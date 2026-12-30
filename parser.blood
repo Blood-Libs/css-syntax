@@ -1,0 +1,898 @@
+/// W3C CSS Syntax Module Level 3 (§5) & CSS Nesting Level 1 stylesheet, rule,
+/// and declaration parser with tolerant error recovery and `max_depth` nesting guard.
+namespace css_syntax
+
+/// Default maximum nesting depth for blocks, functions, and nested rules.
+pub const DEFAULT_MAX_DEPTH: u64 = 64u64
+
+@inline
+priv fn is_matching_close(tok: CssToken, kind: BlockKind) -> bool {
+    match kind {
+        .Curly => tok is .RightCurly,
+        .Square => tok is .RightSquare,
+        .Paren => tok is .RightParen,
+    }
+}
+
+@inline
+priv fn is_matching_open(tok: CssToken, kind: BlockKind) -> bool {
+    match kind {
+        .Curly => tok is .LeftCurly,
+        .Square => tok is .LeftSquare,
+        .Paren => tok is .LeftParen || tok is .Function(_),
+    }
+}
+
+/// Linearly skip tokens inside an over-deep block or function until its balanced closing token or EOF.
+priv fn skip_balanced_tokens(tokens: [SpannedToken], mut pos: u64, kind: BlockKind) -> u64 {
+    let nesting: u64 = 1u64
+    let last_end: u64 = if pos > 0u64 && pos <= tokens.len() {
+        tokens[pos - 1u64].span.end
+    } else {
+        0u64
+    }
+    while pos < tokens.len() && nesting > 0u64 {
+        let st: view SpannedToken = tokens[pos]
+        last_end = st.span.end
+        if is_matching_open(st.token, kind) {
+            nesting += 1u64
+        } else if is_matching_close(st.token, kind) {
+            nesting -= 1u64
+        }
+        pos += 1u64
+    }
+    last_end
+}
+
+/// §5.4.7 Consume a simple block `{ ... }`, `[ ... ]`, or `( ... )`.
+priv fn consume_simple_block_tokens(
+    tokens: [SpannedToken],
+    mut pos: u64,
+    kind: BlockKind,
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> SimpleBlock {
+    let open_span: Span = tokens[pos].span
+    pos += 1u64
+    if depth >= max_depth {
+        warnings.push(CssWarning.new(
+            .MaxDepthExceeded,
+            open_span,
+            "maximum CSS nesting depth (${max_depth}) exceeded",
+        ))
+        let end_off: u64 = skip_balanced_tokens(tokens, mut pos, kind)
+        return SimpleBlock { kind, value: [], span: Span.new(open_span.start, end_off) }
+    }
+    let value: Vec<ComponentValue> = []
+    let end_off: u64 = open_span.end
+    loop {
+        if pos >= tokens.len() {
+            warnings.push(CssWarning.new(
+                .UnclosedBlock,
+                open_span,
+                "unclosed CSS block at EOF",
+            ))
+            break
+        }
+        if is_matching_close(tokens[pos].token, kind) {
+            end_off = tokens[pos].span.end
+            pos += 1u64
+            break
+        }
+        if consume_component_value_tokens(tokens, mut pos, depth + 1u64, max_depth, mut warnings) is .Some(cv) {
+            end_off = cv.span().end
+            value.push(move cv)
+        } else {
+            break
+        }
+    }
+    SimpleBlock { kind, value, span: Span.new(open_span.start, end_off) }
+}
+
+/// §5.4.8 Consume a function block `name( ... )`.
+priv fn consume_function_tokens(
+    tokens: [SpannedToken],
+    mut pos: u64,
+    move name: str,
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> FunctionBlock {
+    let open_span: Span = tokens[pos].span
+    pos += 1u64
+    if depth >= max_depth {
+        warnings.push(CssWarning.new(
+            .MaxDepthExceeded,
+            open_span,
+            "maximum CSS nesting depth (${max_depth}) exceeded",
+        ))
+        let end_off: u64 = skip_balanced_tokens(tokens, mut pos, .Paren)
+        return FunctionBlock { name, value: [], span: Span.new(open_span.start, end_off) }
+    }
+    let value: Vec<ComponentValue> = []
+    let end_off: u64 = open_span.end
+    loop {
+        if pos >= tokens.len() {
+            warnings.push(CssWarning.new(
+                .UnclosedBlock,
+                open_span,
+                "unclosed CSS function at EOF",
+            ))
+            break
+        }
+        if tokens[pos].token is .RightParen {
+            end_off = tokens[pos].span.end
+            pos += 1u64
+            break
+        }
+        if consume_component_value_tokens(tokens, mut pos, depth + 1u64, max_depth, mut warnings) is .Some(cv) {
+            end_off = cv.span().end
+            value.push(move cv)
+        } else {
+            break
+        }
+    }
+    FunctionBlock { name, value, span: Span.new(open_span.start, end_off) }
+}
+
+/// §5.4.6 Consume a single component value from a token slice.
+priv fn consume_component_value_tokens(
+    tokens: [SpannedToken],
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> Option<ComponentValue> {
+    if pos >= tokens.len() {
+        return .None
+    }
+    match tokens[pos].token {
+        .LeftCurly => .Some(.SimpleBlock(consume_simple_block_tokens(tokens, mut pos, .Curly, depth, max_depth, mut warnings))),
+        .LeftSquare => .Some(.SimpleBlock(consume_simple_block_tokens(tokens, mut pos, .Square, depth, max_depth, mut warnings))),
+        .LeftParen => .Some(.SimpleBlock(consume_simple_block_tokens(tokens, mut pos, .Paren, depth, max_depth, mut warnings))),
+        .Function(fn_name) => {
+            let owned_name: str = fn_name.clone()
+            .Some(.Function(consume_function_tokens(tokens, mut pos, move owned_name, depth, max_depth, mut warnings)))
+        },
+        _ => {
+            let tok_copy: SpannedToken = tokens[pos].clone()
+            pos += 1u64
+            .Some(.Token(move tok_copy))
+        },
+    }
+}
+
+/// Trim leading and trailing `<whitespace-token>` component values.
+priv fn trim_component_values(values: [ComponentValue]) -> Vec<ComponentValue> {
+    let start: u64 = 0u64
+    let end: u64 = values.len()
+    while start < end && values[start].is_whitespace() {
+        start += 1u64
+    }
+    while end > start && values[end - 1u64].is_whitespace() {
+        end -= 1u64
+    }
+    let out: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(end - start)
+    for i in start..end {
+        out.push(values[i].clone())
+    }
+    out
+}
+
+/// Compute the bounding `Span` of a slice of component values, falling back to `fallback`.
+priv fn span_of_values(values: [ComponentValue], fallback: Span) -> Span {
+    if values.len() == 0u64 {
+        return fallback
+    }
+    let first: Span = values[0u64].span()
+    let last: Span = values[values.len() - 1u64].span()
+    Span.merge(first, last)
+}
+
+// --- At-Rule Classification ---
+
+@derive(Copy, Eq)
+priv enum AtRuleBodyKind {
+    /// `@media`, `@supports`, `@layer`, `@container`, `@scope`, `@starting-style`, `@document`.
+    ConditionalGroup,
+    /// `@keyframes`, `@-webkit-keyframes`, `@-moz-keyframes`.
+    Keyframes,
+    /// `@font-face`, `@property`, `@counter-style`, `@font-palette-values`, `@position-try`, `@view-transition`, margin boxes.
+    DeclarationsOnly,
+    /// `@page` (declarations + nested `@top-center` etc. margin at-rules).
+    MixedPage,
+    /// `@import`, `@charset`, `@namespace`, or unknown at-rule.
+    Generic,
+}
+
+priv fn classify_at_rule(name: str) -> AtRuleBodyKind {
+    if std.text.eq_ignore_ascii_case(name, "media")
+        || std.text.eq_ignore_ascii_case(name, "supports")
+        || std.text.eq_ignore_ascii_case(name, "layer")
+        || std.text.eq_ignore_ascii_case(name, "container")
+        || std.text.eq_ignore_ascii_case(name, "scope")
+        || std.text.eq_ignore_ascii_case(name, "starting-style")
+        || std.text.eq_ignore_ascii_case(name, "document") {
+        .ConditionalGroup
+    } else if std.text.eq_ignore_ascii_case(name, "keyframes")
+        || std.text.eq_ignore_ascii_case(name, "-webkit-keyframes")
+        || std.text.eq_ignore_ascii_case(name, "-moz-keyframes") {
+        .Keyframes
+    } else if std.text.eq_ignore_ascii_case(name, "font-face")
+        || std.text.eq_ignore_ascii_case(name, "property")
+        || std.text.eq_ignore_ascii_case(name, "counter-style")
+        || std.text.eq_ignore_ascii_case(name, "font-palette-values")
+        || std.text.eq_ignore_ascii_case(name, "position-try")
+        || std.text.eq_ignore_ascii_case(name, "view-transition")
+        || std.text.eq_ignore_ascii_case(name, "top-left-corner")
+        || std.text.eq_ignore_ascii_case(name, "top-left")
+        || std.text.eq_ignore_ascii_case(name, "top-center")
+        || std.text.eq_ignore_ascii_case(name, "top-right")
+        || std.text.eq_ignore_ascii_case(name, "top-right-corner")
+        || std.text.eq_ignore_ascii_case(name, "bottom-left-corner")
+        || std.text.eq_ignore_ascii_case(name, "bottom-left")
+        || std.text.eq_ignore_ascii_case(name, "bottom-center")
+        || std.text.eq_ignore_ascii_case(name, "bottom-right")
+        || std.text.eq_ignore_ascii_case(name, "bottom-right-corner")
+        || std.text.eq_ignore_ascii_case(name, "left-top")
+        || std.text.eq_ignore_ascii_case(name, "left-middle")
+        || std.text.eq_ignore_ascii_case(name, "left-bottom")
+        || std.text.eq_ignore_ascii_case(name, "right-top")
+        || std.text.eq_ignore_ascii_case(name, "right-middle")
+        || std.text.eq_ignore_ascii_case(name, "right-bottom") {
+        .DeclarationsOnly
+    } else if std.text.eq_ignore_ascii_case(name, "page") {
+        .MixedPage
+    } else {
+        .Generic
+    }
+}
+
+// --- Declaration Extraction (§5.4.5) ---
+
+/// Extract trailing `!important` (case-insensitive) from `vals`, returning `(cleaned_value, important)`.
+priv fn extract_important(raw_vals: [ComponentValue], is_custom_prop: bool) -> (Vec<ComponentValue>, bool) {
+    let end: u64 = raw_vals.len()
+    // Locate last non-whitespace value.
+    let i_imp: u64 = end
+    while i_imp > 0u64 && raw_vals[i_imp - 1u64].is_whitespace() {
+        i_imp -= 1u64
+    }
+    let important: bool = false
+    let cut_end: u64 = end
+    if i_imp > 0u64 {
+        let is_imp_ident: bool = match raw_vals[i_imp - 1u64] {
+            .Token(st) => match st.token {
+                .Ident(w) => std.text.eq_ignore_ascii_case(w, "important"),
+                _ => false,
+            },
+            _ => false,
+        }
+        if is_imp_ident {
+            let i_bang: u64 = i_imp - 1u64
+            while i_bang > 0u64 && raw_vals[i_bang - 1u64].is_whitespace() {
+                i_bang -= 1u64
+            }
+            if i_bang > 0u64 {
+                let is_bang: bool = match raw_vals[i_bang - 1u64] {
+                    .Token(st) => st.token == .Delim(0x21u32),
+                    _ => false,
+                }
+                if is_bang {
+                    important = true
+                    cut_end = i_bang - 1u64
+                }
+            }
+        }
+    }
+
+    // Trim leading/trailing whitespace, preserving a single space for whitespace-only custom properties.
+    let start: u64 = 0u64
+    let trimmed_end: u64 = cut_end
+    while start < trimmed_end && raw_vals[start].is_whitespace() {
+        start += 1u64
+    }
+    while trimmed_end > start && raw_vals[trimmed_end - 1u64].is_whitespace() {
+        trimmed_end -= 1u64
+    }
+    if start == trimmed_end && is_custom_prop && cut_end > 0u64 {
+        // Whitespace-only custom property value (e.g. `--empty: ;`): preserve one whitespace token.
+        let one_ws: Vec<ComponentValue> = [raw_vals[0u64].clone()]
+        return (one_ws, important)
+    }
+    let out: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(trimmed_end - start)
+    for i in start..trimmed_end {
+        out.push(raw_vals[i].clone())
+    }
+    (out, important)
+}
+
+/// Try parsing a slice of component values `item` (already delimited by `;` / block end) as a
+/// `Declaration` (`<ident> : <value> [!important]`). Returns `.None` and logs a warning if malformed.
+priv fn parse_declaration_item(item: [ComponentValue], mut warnings: Vec<CssWarning>) -> Option<Declaration> {
+    let n: u64 = item.len()
+    let i: u64 = 0u64
+    while i < n && item[i].is_whitespace() {
+        i += 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let decl_start_span: Span = item[i].span()
+    let decl_full_span: Span = span_of_values(item[i..n], decl_start_span)
+
+    let prop_name: str = match item[i] {
+        .Token(st) => match st.token {
+            .Ident(s) => s.clone(),
+            _ => {
+                warnings.push(CssWarning.new(
+                    .InvalidDeclaration,
+                    decl_full_span,
+                    "expected property identifier at start of declaration",
+                ))
+                return .None
+            },
+        },
+        _ => {
+            warnings.push(CssWarning.new(
+                .InvalidDeclaration,
+                decl_full_span,
+                "expected property identifier at start of declaration",
+            ))
+            return .None
+        },
+    }
+    i += 1u64
+    while i < n && item[i].is_whitespace() {
+        i += 1u64
+    }
+    let has_colon: bool = if i < n {
+        match item[i] {
+            .Token(st) => st.token is .Colon,
+            _ => false,
+        }
+    } else {
+        false
+    }
+    if !has_colon {
+        warnings.push(CssWarning.new(
+            .InvalidDeclaration,
+            decl_full_span,
+            "missing ':' in CSS declaration '${prop_name}'",
+        ))
+        return .None
+    }
+    i += 1u64
+    let is_custom: bool = is_valid_custom_property(prop_name)
+    let (val, important): (Vec<ComponentValue>, bool) = extract_important(item[i..n], is_custom)
+    .Some(Declaration { name: prop_name, value: val, important, span: decl_full_span })
+}
+
+// --- ComponentValue-Level Rule & Block Parsers ---
+
+priv fn cv_is_semicolon(cv: ComponentValue) -> bool {
+    match cv {
+        .Token(st) => st.token is .Semicolon,
+        _ => false,
+    }
+}
+
+priv fn cv_is_curly_block(cv: ComponentValue) -> bool {
+    match cv {
+        .SimpleBlock(sb) => sb.kind is .Curly,
+        _ => false,
+    }
+}
+
+/// Parse an `@`-rule from a `ComponentValue` slice starting at `values[pos]` (which must be an `AtKeyword`).
+priv fn consume_at_rule_cv(
+    values: [ComponentValue],
+    mut pos: u64,
+    in_style_context: bool,
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> Rule {
+    let at_span: Span = values[pos].span()
+    let name: str = match values[pos] {
+        .Token(st) => match st.token {
+            .AtKeyword(s) => s.clone(),
+            _ => "",
+        },
+        _ => "",
+    }
+    pos += 1u64
+    let raw_prelude: Vec<ComponentValue> = []
+    let block: Option<SimpleBlock> = .None
+    let end_off: u64 = at_span.end
+    while pos < values.len() {
+        let cur: view ComponentValue = values[pos]
+        if cv_is_semicolon(cur) {
+            end_off = cur.span().end
+            pos += 1u64
+            break
+        }
+        if cur is .SimpleBlock(sb) && sb.kind is .Curly {
+            end_off = sb.span.end
+            block = .Some(sb.clone())
+            pos += 1u64
+            break
+        }
+        end_off = cur.span().end
+        raw_prelude.push(cur.to_owned())
+        pos += 1u64
+    }
+    let prelude: Vec<ComponentValue> = trim_component_values(raw_prelude.view_of())
+    let nested_rules: Vec<Rule> = []
+    let declarations: Vec<Declaration> = []
+
+    if block is .Some(sb) {
+        if depth >= max_depth {
+            warnings.push(CssWarning.new(
+                .MaxDepthExceeded,
+                sb.span,
+                "maximum CSS nesting depth (${max_depth}) exceeded inside @${name}",
+            ))
+        } else {
+            match classify_at_rule(name) {
+                .ConditionalGroup => {
+                    if in_style_context {
+                        let (decls, rules): (Vec<Declaration>, Vec<Rule>) = parse_style_block_cv(
+                            sb.value.view_of(),
+                            depth + 1u64,
+                            max_depth,
+                            mut warnings,
+                        )
+                        declarations = move decls
+                        nested_rules = move rules
+                    } else {
+                        nested_rules = parse_rule_list_cv(
+                            sb.value.view_of(),
+                            false,
+                            depth + 1u64,
+                            max_depth,
+                            mut warnings,
+                        )
+                    }
+                },
+                .Keyframes => {
+                    nested_rules = parse_keyframe_rules_cv(
+                        sb.value.view_of(),
+                        depth + 1u64,
+                        max_depth,
+                        mut warnings,
+                    )
+                },
+                .DeclarationsOnly => {
+                    declarations = parse_declarations_only_cv(sb.value.view_of(), mut warnings)
+                },
+                .MixedPage => {
+                    let (decls, rules): (Vec<Declaration>, Vec<Rule>) = parse_style_block_cv(
+                        sb.value.view_of(),
+                        depth + 1u64,
+                        max_depth,
+                        mut warnings,
+                    )
+                    declarations = move decls
+                    nested_rules = move rules
+                },
+                .Generic => (),
+            }
+        }
+    }
+
+    .AtRule {
+        name,
+        prelude,
+        block,
+        nested_rules,
+        declarations,
+        span: Span.new(at_span.start, end_off),
+    }
+}
+
+/// Parse a declaration-only block (e.g. `@font-face`, `@property`, keyframe block).
+priv fn parse_declarations_only_cv(values: [ComponentValue], mut warnings: Vec<CssWarning>) -> Vec<Declaration> {
+    let decls: Vec<Declaration> = []
+    let n: u64 = values.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && (values[pos].is_whitespace() || cv_is_semicolon(values[pos])) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let item_start: u64 = pos
+        while pos < n && !cv_is_semicolon(values[pos]) {
+            pos += 1u64
+        }
+        if parse_declaration_item(values[item_start..pos], mut warnings) is .Some(d) {
+            decls.push(move d)
+        }
+        if pos < n && cv_is_semicolon(values[pos]) {
+            pos += 1u64
+        }
+    }
+    decls
+}
+
+/// Parse keyframe rules (`from { ... }`, `50% { ... }`, `to { ... }`) inside `@keyframes`.
+priv fn parse_keyframe_rules_cv(
+    values: [ComponentValue],
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    let n: u64 = values.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && values[pos].is_whitespace() {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let rule_start: u64 = values[pos].span().start
+        let raw_prelude: Vec<ComponentValue> = []
+        let found_block: Option<SimpleBlock> = .None
+        while pos < n {
+            if values[pos] is .SimpleBlock(sb) && sb.kind is .Curly {
+                found_block = .Some(sb.clone())
+                pos += 1u64
+                break
+            }
+            raw_prelude.push(values[pos].clone())
+            pos += 1u64
+        }
+        if found_block is .Some(sb) {
+            let prelude: Vec<ComponentValue> = trim_component_values(raw_prelude.view_of())
+            let decls: Vec<Declaration> = if depth >= max_depth {
+                warnings.push(CssWarning.new(.MaxDepthExceeded, sb.span, "maximum CSS nesting depth exceeded"))
+                []
+            } else {
+                parse_declarations_only_cv(sb.value.view_of(), mut warnings)
+            }
+            let span: Span = Span.new(rule_start, sb.span.end)
+            rules.push(.QualifiedRule {
+                prelude,
+                block: sb,
+                declarations: decls,
+                nested_rules: [],
+                span,
+            })
+        } else if raw_prelude.len() > 0u64 {
+            let err_span: Span = span_of_values(raw_prelude.view_of(), Span.new(rule_start, rule_start))
+            warnings.push(CssWarning.new(.MalformedRule, err_span, "keyframe rule missing '{ ... }' block"))
+        }
+    }
+    rules
+}
+
+/// True if `values[start..]` starts with `<ident> <ws>* :` and returns `(is_decl_head, is_custom_prop)`.
+priv fn check_decl_head(values: [ComponentValue], start: u64, end: u64) -> (bool, bool) {
+    if start >= end {
+        return (false, false)
+    }
+    let is_custom: bool = match values[start] {
+        .Token(st) => match st.token {
+            .Ident(s) => is_valid_custom_property(s),
+            _ => return (false, false),
+        },
+        _ => return (false, false),
+    }
+    let j: u64 = start + 1u64
+    while j < end && values[j].is_whitespace() {
+        j += 1u64
+    }
+    if j < end {
+        let is_colon: bool = match values[j] {
+            .Token(st) => st.token is .Colon,
+            _ => false,
+        }
+        return (is_colon, is_custom)
+    }
+    (false, false)
+}
+
+/// W3C CSS Syntax L3 §5.4.4 & CSS Nesting L1: parse a style rule block containing declarations,
+/// nested qualified rules (`& ... { ... }`, `a:hover { ... }`, `.child { ... }`), and nested at-rules.
+priv fn parse_style_block_cv(
+    values: [ComponentValue],
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> (Vec<Declaration>, Vec<Rule>) {
+    let decls: Vec<Declaration> = []
+    let nested: Vec<Rule> = []
+    let n: u64 = values.len()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        while pos < n && (values[pos].is_whitespace() || cv_is_semicolon(values[pos])) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        // Nested @-rule (e.g. `@media`, `@supports`, `@container`, `@top-center`).
+        let is_at: bool = match values[pos] {
+            .Token(st) => st.token is .AtKeyword(_),
+            _ => false,
+        }
+        if is_at {
+            let ar: Rule = consume_at_rule_cv(values, mut pos, true, depth, max_depth, mut warnings)
+            nested.push(move ar)
+            continue
+        }
+
+        let item_start: u64 = pos
+        let (has_decl_head, is_custom): (bool, bool) = check_decl_head(values, item_start, n)
+
+        if has_decl_head && is_custom {
+            // Custom properties (`--*`) may contain arbitrary token streams including `{ ... }` up to `;` or EOF.
+            while pos < n && !cv_is_semicolon(values[pos]) {
+                pos += 1u64
+            }
+            if parse_declaration_item(values[item_start..pos], mut warnings) is .Some(d) {
+                decls.push(move d)
+            }
+            if pos < n && cv_is_semicolon(values[pos]) {
+                pos += 1u64
+            }
+            continue
+        }
+
+        // Scan forward until `;` or a `{ ... }` SimpleBlock (or EOF).
+        // If we hit `{ ... }` before `;`, this is a nested qualified rule (CSS Nesting L1),
+        // even when it started with `ident:` (e.g. `a:hover { color: red; }`)!
+        let scan: u64 = item_start
+        let found_curly: bool = false
+        while scan < n && !cv_is_semicolon(values[scan]) {
+            if cv_is_curly_block(values[scan]) {
+                found_curly = true
+                break
+            }
+            scan += 1u64
+        }
+
+        if found_curly {
+            let rule_start: u64 = values[item_start].span().start
+            let prelude: Vec<ComponentValue> = trim_component_values(values[item_start..scan])
+            if values[scan] is .SimpleBlock(sb) {
+                let block_copy: SimpleBlock = sb.clone()
+                let block_span: Span = block_copy.span
+                pos = scan + 1u64
+                if depth >= max_depth {
+                    warnings.push(CssWarning.new(
+                        .MaxDepthExceeded,
+                        block_span,
+                        "maximum CSS nesting depth (${max_depth}) exceeded",
+                    ))
+                    nested.push(.QualifiedRule {
+                        prelude,
+                        block: block_copy,
+                        declarations: [],
+                        nested_rules: [],
+                        span: Span.new(rule_start, block_span.end),
+                    })
+                } else {
+                    let (child_decls, child_rules): (Vec<Declaration>, Vec<Rule>) = parse_style_block_cv(
+                        block_copy.value.view_of(),
+                        depth + 1u64,
+                        max_depth,
+                        mut warnings,
+                    )
+                    nested.push(.QualifiedRule {
+                        prelude,
+                        block: block_copy,
+                        declarations: child_decls,
+                        nested_rules: child_rules,
+                        span: Span.new(rule_start, block_span.end),
+                    })
+                }
+            } else {
+                pos = scan + 1u64
+            }
+        } else {
+            // Terminated by `;` or EOF without `{ ... }`: parse as declaration (or warn & skip if invalid).
+            if parse_declaration_item(values[item_start..scan], mut warnings) is .Some(d) {
+                decls.push(move d)
+            }
+            pos = if scan < n && cv_is_semicolon(values[scan]) { scan + 1u64 } else { scan }
+        }
+    }
+
+    (decls, nested)
+}
+
+/// Parse a list of rules from a `ComponentValue` slice (§5.4.1).
+priv fn parse_rule_list_cv(
+    values: [ComponentValue],
+    top_level: bool,
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    let n: u64 = values.len()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let cur: view ComponentValue = values[pos]
+        if cur.is_whitespace() {
+            pos += 1u64
+            continue
+        }
+        // Top-level CDO (`<!--`) and CDC (`-->`) are ignored per W3C CSS Syntax L3 §5.4.1.
+        if top_level {
+            let is_cdo_cdc: bool = match cur {
+                .Token(st) => st.token is .Cdo || st.token is .Cdc,
+                _ => false,
+            }
+            if is_cdo_cdc {
+                pos += 1u64
+                continue
+            }
+        }
+        // Stray closing delimiters or empty semicolons at rule level: warn and recover.
+        let is_stray_close: bool = match cur {
+            .Token(st) => st.token is .RightCurly || st.token is .RightSquare || st.token is .RightParen,
+            _ => false,
+        }
+        if is_stray_close {
+            warnings.push(CssWarning.new(
+                .UnexpectedClosingToken,
+                cur.span(),
+                "unexpected closing delimiter at rule level",
+            ))
+            pos += 1u64
+            continue
+        }
+        if cv_is_semicolon(cur) {
+            pos += 1u64
+            continue
+        }
+        let is_at: bool = match cur {
+            .Token(st) => st.token is .AtKeyword(_),
+            _ => false,
+        }
+        if is_at {
+            let ar: Rule = consume_at_rule_cv(values, mut pos, false, depth, max_depth, mut warnings)
+            rules.push(move ar)
+            continue
+        }
+
+        // Qualified rule: collect prelude until `{ ... }` SimpleBlock (or EOF).
+        let rule_start: u64 = cur.span().start
+        let raw_prelude: Vec<ComponentValue> = []
+        let found_block: Option<SimpleBlock> = .None
+        while pos < n {
+            if values[pos] is .SimpleBlock(sb) && sb.kind is .Curly {
+                found_block = .Some(sb.clone())
+                pos += 1u64
+                break
+            }
+            // Stop recovering a stray top-level `}` so subsequent rules aren't swallowed.
+            let hit_stray_rbrace: bool = match values[pos] {
+                .Token(st) => st.token is .RightCurly,
+                _ => false,
+            }
+            if hit_stray_rbrace {
+                warnings.push(CssWarning.new(
+                    .UnexpectedClosingToken,
+                    values[pos].span(),
+                    "unexpected '}' inside rule prelude",
+                ))
+                pos += 1u64
+                break
+            }
+            raw_prelude.push(values[pos].clone())
+            pos += 1u64
+        }
+        if found_block is .Some(sb) {
+            let prelude: Vec<ComponentValue> = trim_component_values(raw_prelude.view_of())
+            let block_span: Span = sb.span
+            if depth >= max_depth {
+                warnings.push(CssWarning.new(
+                    .MaxDepthExceeded,
+                    block_span,
+                    "maximum CSS nesting depth (${max_depth}) exceeded",
+                ))
+                rules.push(.QualifiedRule {
+                    prelude,
+                    block: sb,
+                    declarations: [],
+                    nested_rules: [],
+                    span: Span.new(rule_start, block_span.end),
+                })
+            } else {
+                let (decls, child_rules): (Vec<Declaration>, Vec<Rule>) = parse_style_block_cv(
+                    sb.value.view_of(),
+                    depth + 1u64,
+                    max_depth,
+                    mut warnings,
+                )
+                rules.push(.QualifiedRule {
+                    prelude,
+                    block: sb,
+                    declarations: decls,
+                    nested_rules: child_rules,
+                    span: Span.new(rule_start, block_span.end),
+                })
+            }
+        } else if raw_prelude.len() > 0u64 {
+            let err_span: Span = span_of_values(raw_prelude.view_of(), Span.new(rule_start, rule_start))
+            warnings.push(CssWarning.new(
+                .MalformedRule,
+                err_span,
+                "qualified rule reached end of input without '{ ... }' block",
+            ))
+        }
+    }
+
+    rules
+}
+
+// --- Public Entry Points ---
+
+/// Parse raw CSS bytes into a list of W3C CSS Syntax Level 3 `ComponentValue`s.
+pub fn parse_component_values_bytes(bytes: [u8], opts: ParseOptions) -> (Vec<ComponentValue>, Vec<CssWarning>) {
+    let TokenizeResult { tokens, warnings, .. } = tokenize_bytes_full(bytes)
+    let out: Vec<ComponentValue> = []
+    let pos: u64 = 0u64
+    let max_d: u64 = if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
+    while pos < tokens.len() {
+        if consume_component_value_tokens(tokens.view_of(), mut pos, 0u64, max_d, mut warnings) is .Some(cv) {
+            out.push(move cv)
+        } else {
+            break
+        }
+    }
+    (out, warnings)
+}
+
+/// Parse a CSS string into a list of `ComponentValue`s using default options (`max_depth = 64`).
+pub fn parse_component_values(src: str) -> Vec<ComponentValue> {
+    let (vals, _): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_bytes(src, ParseOptions.default())
+    vals
+}
+
+/// Parse a CSS stylesheet from raw bytes with explicit `ParseOptions`, returning the AST and all
+/// non-fatal W3C recovery warnings. Never traps on any byte input.
+pub fn parse_stylesheet_bytes_with_options(bytes: [u8], opts: ParseOptions) -> ParseResult {
+    let max_d: u64 = if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
+    let (values, warnings): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_bytes(bytes, opts)
+    let rules: Vec<Rule> = parse_rule_list_cv(values.view_of(), true, 0u64, max_d, mut warnings)
+    ParseResult { stylesheet: Stylesheet { rules }, warnings }
+}
+
+/// Parse a CSS stylesheet string with explicit `ParseOptions`, collecting recovery warnings.
+pub fn parse_stylesheet_with_options(src: str, opts: ParseOptions) -> ParseResult {
+    parse_stylesheet_bytes_with_options(src, opts)
+}
+
+/// Parse a CSS stylesheet string with default options (`max_depth = 64`), collecting recovery warnings.
+pub fn parse_stylesheet_with_warnings(src: str) -> ParseResult {
+    parse_stylesheet_bytes_with_options(src, ParseOptions.default())
+}
+
+/// Parse a CSS stylesheet string with default options (`max_depth = 64`) and tolerant recovery.
+pub fn parse_stylesheet(src: str) -> Stylesheet {
+    let ParseResult { stylesheet, .. } = parse_stylesheet_bytes_with_options(src, ParseOptions.default())
+    stylesheet
+}
+
+/// Parse raw CSS bytes into a `Stylesheet` with default options (`max_depth = 64`).
+pub fn parse_stylesheet_bytes(bytes: [u8]) -> Stylesheet {
+    let ParseResult { stylesheet, .. } = parse_stylesheet_bytes_with_options(bytes, ParseOptions.default())
+    stylesheet
+}
+
+/// Parse a standalone CSS declaration list (e.g. an HTML `style="..."` attribute) into `Vec<Declaration>`.
+pub fn parse_declaration_list(src: str) -> Vec<Declaration> {
+    let (values, warnings): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_bytes(src, ParseOptions.default())
+    parse_declarations_only_cv(values.view_of(), mut warnings)
+}

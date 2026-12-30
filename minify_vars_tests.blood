@@ -1,0 +1,210 @@
+/// Comprehensive tests for `minify_css`, `format_css`, `to_json` (validated via `std.json.Cursor`),
+/// and W3C CSS Custom Properties Level 1 (`resolve_custom_properties`).
+namespace css_syntax
+
+test "minify_css strips comments, preserves /*! license */, collapses whitespace, drops trailing ;, shortens hex & 0px" {
+    let css: str = "/*! License MIT */\n/* strip me */\nbody  >  .card ,  ul   li  {\n  color : #AABBCC ;\n  background : #11223344 ;\n  margin : 0px  0em  10px  0rem ;\n  padding : 0% ;\n  transition : opacity 0s ;\n}"
+    let min: str = minify_css(css)
+    assert min == "/*! License MIT */body>.card,ul li{color:#abc;background:#1234;margin:0 0 10px 0;padding:0%;transition:opacity 0s}"
+    assert minify_css(min) == min
+
+    // Opting out of preserving license comments removes `/*! ... */`.
+    let no_lic: MinifyOptions = MinifyOptions {
+        preserve_license_comments: false,
+        shorten_hex_colors: true,
+        shorten_zero_units: true,
+        drop_trailing_semicolon: true,
+    }
+    assert minify_css_with_options(css, no_lic) == "body>.card,ul li{color:#abc;background:#1234;margin:0 0 10px 0;padding:0%;transition:opacity 0s}"
+}
+
+test "minify_css preserves calc(100% - 20px), calc(0px + 10px), keyframes 0%, descendant selectors, strings, and ID hex selectors" {
+    // 1. calc(...) spaces around + and - AND 0px inside calc MUST stay intact!
+    assert minify_css(".box { width: calc(100% - 20px); height: calc(0px + 10px); }") == ".box{width:calc(100% - 20px);height:calc(0px + 10px)}"
+
+    // 2. @keyframes 0% MUST NOT lose `%`!
+    assert minify_css("@keyframes spin { 0% { opacity: 0px; } 100% { opacity: 1; } }") == "@keyframes spin{0%{opacity:0}100%{opacity:1}}"
+
+    // 3. @media `and (` MUST keep space between `and` and `(` (otherwise `and(` becomes a Function token)!
+    assert minify_css("@media screen and (min-width: 768px) { a b { color: #ff00aa; } }") == "@media screen and (min-width:768px){a b{color:#f0a}}"
+
+    // 4. Descendant selectors (`a b`, `div :hover`, `div [href]`, `div *`) keep separating whitespace!
+    assert minify_css("a   b, div  :hover, div  [href], div  * { color: red; }") == "a b,div :hover,div [href],div *{color:red}"
+
+    // 5. ID selector `#aabbcc` MUST NOT be shortened to `#abc` (it's an element ID, not a color)!
+    assert minify_css("#aabbcc { color: #aabbcc; }") == "#aabbcc{color:#abc}"
+
+    // 6. Strings with spaces and `/* ... */` inside are never corrupted!
+    assert minify_css(".x::after { content: \"a  +  b /* keep */\"; }") == ".x::after{content:\"a  +  b /* keep */\"}"
+
+    // 7. Stripping a comment between two adjacent tokens inserts space when needed to prevent fusion.
+    assert minify_css(".x { margin: 10px/*gap*/20px; }") == ".x{margin:10px 20px}"
+
+    // 8. Custom properties keep `0px` unit intact (might be used inside `calc(var(--z) + 1px)`).
+    assert minify_css(":root { --zero: 0px; }") == ":root{--zero:0px}"
+}
+
+test "format_css pretty-prints and round-trips through parse_stylesheet" {
+    let src: str = "@media (min-width: 768px) { .card { color: #111 !important; &:hover { color: #0070f3; } } } @font-face { font-family: \"Inter\"; }"
+    let sheet1: Stylesheet = parse_stylesheet(src)
+    let pretty: str = format_css(sheet1, 2u64)
+    let sheet2: Stylesheet = parse_stylesheet(pretty)
+
+    assert sheet1.rule_count() == sheet2.rule_count()
+    assert sheet1.declaration_count() == sheet2.declaration_count()
+    assert format_css(sheet2, 2u64) == pretty
+}
+
+test "to_json, tokens_to_json, and selector_list_to_json emit valid RFC 8259 JSON verifiable by std.json.Cursor" {
+    let sheet: Stylesheet = parse_stylesheet("@import \"a.css\"; .btn { color: red !important; padding: 8px; }")
+    let json: str = to_json(sheet)
+    let c: std.json.Cursor = std.json.Cursor.new(json)
+    assert c.field("type")?.as_str()? == "stylesheet"
+    let stats: std.json.Cursor = c.field("stats")?
+    assert stats.field("rule_count")?.as_u64()? == 2u64
+    assert stats.field("at_rule_count")?.as_u64()? == 1u64
+    assert stats.field("qualified_rule_count")?.as_u64()? == 1u64
+    assert stats.field("declaration_count")?.as_u64()? == 2u64
+
+    let tjson: str = tokens_to_json(tokenize("a { color: 10px }").view_of())
+    let tc: std.json.Cursor = std.json.Cursor.new(tjson)
+    assert tc.index(0u64)?.field("kind")?.as_str()? == "ident"
+
+    let sl: SelectorList = parse_selector_list("div:not(.foo, #bar), :where(#x)")?
+    let sjson: str = selector_list_to_json(sl)
+    let sc: std.json.Cursor = std.json.Cursor.new(sjson)
+    assert sc.field("max_specificity")?.index(0u64)?.as_u64()? == 1u64
+    assert sc.field("max_specificity")?.index(2u64)?.as_u64()? == 1u64
+}
+
+test "resolve_custom_properties resolves chains, nested fallbacks, inheritance, and inside functions" {
+    let inherited: VarMap = VarMap.from_pairs([
+        ("--base", "8px"),
+        ("--brand", "#0070f3"),
+        ("--r", "255"),
+    ])
+    let decls: Vec<Declaration> = parse_declaration_list(
+        "--double: calc(var(--base) * 2); --color: var(--override, var(--brand)); padding: var(--double); color: var(--color); background: rgb(var(--r), var(--g, 128), var(--b, var(--fallback-b, 0))); font-size: var(--missing-a, var(--missing-b, 16px));"
+    )
+    let res: VarResolveResult = resolve_custom_properties_with_report(decls.view_of(), inherited)
+    assert res.cyclic_vars.len() == 0u64
+    assert res.invalidated_properties.len() == 0u64
+    assert res.declarations.len() == 6u64
+
+    assert format_component_values(res.declarations[2u64].value.view_of()) == "calc(8px * 2)"
+    assert format_component_values(res.declarations[3u64].value.view_of()) == "#0070f3"
+    assert format_component_values(res.declarations[4u64].value.view_of()) == "rgb(255, 128, 0)"
+    assert format_component_values(res.declarations[5u64].value.view_of()) == "16px"
+    assert res.resolved_vars.get_formatted("--double") == .Some("calc(8px * 2)")
+}
+
+test "resolve_custom_properties detects cycles per W3C CSS Variables L1 §3 and honors fallbacks outside cycles" {
+    // Mutual cycle `--a <-> --b`, self-cycle with fallback `--self: var(--self, blue)`,
+    // plus non-cyclic `--ok: var(--a, yellow)` and properties referencing them!
+    let decls: Vec<Declaration> = parse_declaration_list(
+        "--a: var(--b); --b: var(--a); --self: var(--self, blue); --ok: var(--a, yellow); color: var(--a); background: var(--a, red); border-color: var(--self, green); outline-color: var(--ok);"
+    )
+    let res: VarResolveResult = resolve_custom_properties_with_report(decls.view_of(), VarMap.new())
+
+    // `--a`, `--b`, and `--self` must all be flagged cyclic and invalid at computed-value time!
+    assert res.cyclic_vars.len() == 3u64
+    assert !res.resolved_vars.contains("--a")
+    assert !res.resolved_vars.contains("--b")
+    assert !res.resolved_vars.contains("--self")
+    // `--ok` is NOT part of the cycle, so it resolves to fallback `yellow`!
+    assert res.resolved_vars.get_formatted("--ok") == .Some("yellow")
+
+    // `color: var(--a)` has no fallback -> invalidated!
+    // `background: var(--a, red)` -> `red`!
+    // `border-color: var(--self, green)` -> `green` (NOT `blue` because `--self` is cyclic)!
+    // `outline-color: var(--ok)` -> `yellow`!
+    let found_bg: Option<str> = .None
+    let found_border: Option<str> = .None
+    let found_outline: Option<str> = .None
+    let found_color: bool = false
+    for i in 0u64..res.declarations.len() {
+        let d: view Declaration = res.declarations[i]
+        if d.name == "color" {
+            found_color = true
+        } else if d.name == "background" {
+            found_bg = .Some(format_component_values(d.value.view_of()))
+        } else if d.name == "border-color" {
+            found_border = .Some(format_component_values(d.value.view_of()))
+        } else if d.name == "outline-color" {
+            found_outline = .Some(format_component_values(d.value.view_of()))
+        }
+    }
+    assert !found_color
+    assert found_bg == .Some("red")
+    assert found_border == .Some("green")
+    assert found_outline == .Some("yellow")
+}
+
+test "resolve_custom_properties handles !important cascade, initial/inherit keywords, invalid var() syntax, and billion-laughs guard" {
+    let inherited: VarMap = VarMap.from_pairs([("--x", "10px"), ("--y", "20px")])
+    let decls: Vec<Declaration> = parse_declaration_list(
+        "--x: initial; --y: inherit; --z: 1px !important; --z: 99px; a: var(--x, 5px); b: var(--y); c: var(--z); d: var(); e: var(notcustom);"
+    )
+    let resolved: Vec<Declaration> = resolve_custom_properties(decls.view_of(), inherited)
+    let got_a: Option<str> = .None
+    let got_b: Option<str> = .None
+    let got_c: Option<str> = .None
+    let got_d: bool = false
+    let got_e: bool = false
+    for i in 0u64..resolved.len() {
+        let d: view Declaration = resolved[i]
+        if d.name == "a" { got_a = .Some(format_component_values(d.value.view_of())) }
+        if d.name == "b" { got_b = .Some(format_component_values(d.value.view_of())) }
+        if d.name == "c" { got_c = .Some(format_component_values(d.value.view_of())) }
+        if d.name == "d" { got_d = true }
+        if d.name == "e" { got_e = true }
+    }
+    assert got_a == .Some("5px")
+    assert got_b == .Some("20px")
+    assert got_c == .Some("1px")
+    assert !got_d
+    assert !got_e
+
+    // Billion-laughs exponential expansion guard (`2^16` tokens) must invalidate cleanly without OOM/trap.
+    let bomb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    bomb.push_str("--v0: a a;")
+    for k in 1u64..16u64 {
+        let prev: u64 = k - 1u64
+        bomb.push_str(" --v${k}: var(--v${prev}) var(--v${prev});")
+    }
+    bomb.push_str(" content: var(--v15);")
+    let bomb_decls: Vec<Declaration> = parse_declaration_list(bomb.to_str() ?? "")
+    let bomb_res: VarResolveResult = resolve_custom_properties_with_report(bomb_decls.view_of(), VarMap.new())
+    assert bomb_res.invalidated_properties.len() > 0u64
+}
+
+test "minify_css handles nested calc parens, var empty space fallback, custom property space, and redundant semicolons" {
+    assert minify_css(".x { width: calc((100% - 20px) / 2); height: min(10px + 2px, 50% - 1rem); }")
+        == ".x{width:calc((100% - 20px) / 2);height:min(10px + 2px,50% - 1rem)}"
+    assert minify_css(".x { ;;; color: red ;;; }") == ".x{color:red}"
+    assert minify_css(":root { --empty: ; color: var(--empty, ); }") == ":root{--empty: ;color:var(--empty, )}"
+    assert minify_css(minify_css(":root { --empty: ; color: var(--empty, ); }"))
+        == ":root{--empty: ;color:var(--empty, )}"
+}
+
+test "resolve_custom_properties handles 3-node cycles and multi-level scope inheritance" {
+    let root_decls: Vec<Declaration> = parse_declaration_list("--accent: #0070f3; --space: 4px; --pad: calc(var(--space) * 2);")
+    let root_res: VarResolveResult = resolve_custom_properties_with_report(root_decls.view_of(), VarMap.new())
+    assert root_res.resolved_vars.get_formatted("--pad") == .Some("calc(4px * 2)")
+
+    // Child element inherits `root_res.resolved_vars` and overrides `--space`.
+    let child_decls: Vec<Declaration> = parse_declaration_list("--space: 8px; padding: var(--pad); color: var(--accent); margin: var(--space);")
+    let child_res: VarResolveResult = resolve_custom_properties_with_report(child_decls.view_of(), root_res.resolved_vars)
+    assert child_res.declarations.len() == 4u64
+    assert format_component_values(child_res.declarations[1u64].value.view_of()) == "calc(4px * 2)"
+    assert format_component_values(child_res.declarations[2u64].value.view_of()) == "#0070f3"
+    assert format_component_values(child_res.declarations[3u64].value.view_of()) == "8px"
+
+    // 3-node cycle `--x -> --y -> --z -> --x`.
+    let cyc3: Vec<Declaration> = parse_declaration_list("--x: var(--y); --y: var(--z); --z: var(--x); a: var(--x); b: var(--z, ok);")
+    let cyc3_res: VarResolveResult = resolve_custom_properties_with_report(cyc3.view_of(), VarMap.new())
+    assert cyc3_res.cyclic_vars.len() == 3u64
+    assert cyc3_res.declarations.len() == 1u64
+    assert cyc3_res.declarations[0u64].name == "b"
+    assert format_component_values(cyc3_res.declarations[0u64].value.view_of()) == "ok"
+}

@@ -1,0 +1,10 @@
+/// Pure Blood W3C CSS Syntax Module Level 3 tokenizer & parser,
+/// W3C Selectors Level 4 parser & specificity engine, CSS Nesting Level 1,
+/// CSS Custom Properties Level 1 (`--*` & `var()`) resolver, minifier, pretty formatter, and JSON exporter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "css_syntax"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

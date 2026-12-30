@@ -1,0 +1,442 @@
+/// W3C CSS Custom Properties for Cascading Variables Module Level 1 (`--*` & `var()`) resolver
+/// with HashDoS-resistant `std.SecureMap` storage, recursive fallback evaluation, cycle detection,
+/// inheritance scoping, and exponential-expansion DoS bounds.
+namespace css_syntax
+
+/// Maximum recursion depth when resolving nested `var(...)` chains.
+pub const MAX_VAR_DEPTH: u64 = 64u64
+
+/// Maximum expanded `ComponentValue` budget per resolved property (prevents billion-laughs expansion).
+pub const MAX_VAR_EXPANDED_VALUES: u64 = 4096u64
+
+priv fn default_var_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x63u8, 0x73u8, 0x73u8, 0x5Fu8,
+        0x76u8, 0x61u8, 0x72u8, 0x73u8,
+        0x94u8, 0x01u8, 0x26u8, 0x33u8,
+        0xA7u8, 0x4Cu8, 0xD1u8, 0xE9u8,
+    ])
+}
+
+/// Scoped map of CSS custom property names (`--*`) to their `Vec<ComponentValue>` values,
+/// backed by HashDoS-safe `std.SecureMap`.
+pub struct VarMap {
+    priv inner: std.SecureMap<str, Vec<ComponentValue>>,
+}
+
+/// Create an empty `VarMap` using a deterministic pure SipHash-1-3 key (`caps: []` compatible).
+pub fn VarMap.new() -> VarMap {
+    VarMap { inner: std.SecureMap.with_key(default_var_sip_key()) }
+}
+
+/// Create an empty `VarMap` with a caller-supplied `std.crypto.SipKey`.
+pub fn VarMap.with_key(key: std.crypto.SipKey) -> VarMap {
+    VarMap { inner: std.SecureMap.with_key(key) }
+}
+
+/// Insert or overwrite a custom property `name` with parsed component values `value`.
+pub fn VarMap.set(mut m: VarMap, move name: str, move value: Vec<ComponentValue>) {
+    m.inner.insert(move name, move value)
+}
+
+/// Insert or overwrite a custom property `name` by parsing `value_css` into component values.
+pub fn VarMap.set_str(mut m: VarMap, move name: str, value_css: str) {
+    let vals: Vec<ComponentValue> = trim_component_values(parse_component_values(value_css).view_of())
+    m.inner.insert(move name, move vals)
+}
+
+/// Build a `VarMap` from `(name, css_value)` string pairs.
+pub fn VarMap.from_pairs(pairs: [(str, str)]) -> VarMap {
+    let m: VarMap = VarMap.new()
+    for i in 0u64..pairs.len() {
+        let name: str = pairs[i].0.clone()
+        m.set_str(move name, pairs[i].1)
+    }
+    m
+}
+
+/// Borrow the stored value for `name` without copying, or `.None` when absent.
+pub fn VarMap.get_view(m: VarMap, name: str) -> Option<view Vec<ComponentValue>> {
+    m.inner.get_view_str(name)
+}
+
+/// Return a cloned value for `name`, or `.None` when absent.
+pub fn VarMap.get_cloned(m: VarMap, name: str) -> Option<Vec<ComponentValue>> {
+    m.inner.get_cloned_str(name)
+}
+
+/// Return the formatted CSS string for `name`, or `.None` when absent.
+pub fn VarMap.get_formatted(m: VarMap, name: str) -> Option<str> {
+    match m.inner.get_view_str(name) {
+        .Some(vals) => .Some(format_component_values(vals.view_of())),
+        .None => .None,
+    }
+}
+
+/// True iff `name` is present in `m`.
+pub fn VarMap.contains(m: VarMap, name: str) -> bool {
+    m.inner.contains_str(name)
+}
+
+/// Number of custom properties in `m`.
+pub fn VarMap.len(m: VarMap) -> u64 {
+    m.inner.len()
+}
+
+/// True iff `m` contains zero custom properties.
+pub fn VarMap.is_empty(m: VarMap) -> bool {
+    m.inner.is_empty()
+}
+
+/// Remove `name` from `m`, returning its prior value if present.
+pub fn VarMap.remove(mut m: VarMap, name: str) -> Option<Vec<ComponentValue>> {
+    m.inner.remove(name)
+}
+
+/// Borrow all stored custom property names in insertion order.
+pub fn VarMap.keys_view(m: VarMap) -> [str] {
+    m.inner.keys_view()
+}
+
+/// Detailed result of resolving custom properties on a declaration block.
+pub struct VarResolveResult {
+    /// Resolved declarations (properties invalidated at computed-value time are omitted).
+    pub declarations: Vec<Declaration>,
+    /// Final resolved custom property environment (inheritable by child elements).
+    pub resolved_vars: VarMap,
+    /// Names of custom properties detected in dependency cycles (guaranteed-invalid per W3C §3).
+    pub cyclic_vars: Vec<str>,
+    /// Names of declarations that became invalid at computed-value time.
+    pub invalidated_properties: Vec<str>,
+}
+
+// --- Internal Resolution Engine ---
+
+priv const STATE_UNVISITED: u8 = 0u8
+priv const STATE_VISITING: u8 = 1u8
+priv const STATE_VALID: u8 = 2u8
+priv const STATE_INVALID: u8 = 3u8
+
+priv struct VarResolver {
+    raw_vars: std.SecureMap<str, Vec<ComponentValue>>,
+    states: std.SecureMap<str, u8>,
+    resolved: std.SecureMap<str, Vec<ComponentValue>>,
+    in_cycle: std.SecureMap<str, bool>,
+    visiting: Vec<str>,
+    cyclic_vars: Vec<str>,
+}
+
+priv fn VarResolver.new() -> VarResolver {
+    let key: std.crypto.SipKey = default_var_sip_key()
+    VarResolver {
+        raw_vars: std.SecureMap.with_key(key),
+        states: std.SecureMap.with_key(key),
+        resolved: std.SecureMap.with_key(key),
+        in_cycle: std.SecureMap.with_key(key),
+        visiting: [],
+        cyclic_vars: [],
+    }
+}
+
+priv fn is_single_ident_keyword(values: [ComponentValue], kw: str) -> bool {
+    let start: u64 = 0u64
+    let end: u64 = values.len()
+    while start < end && values[start].is_whitespace() {
+        start += 1u64
+    }
+    while end > start && values[end - 1u64].is_whitespace() {
+        end -= 1u64
+    }
+    if end - start != 1u64 {
+        return false
+    }
+    match values[start] {
+        .Token(st) => match st.token {
+            .Ident(s) => std.text.eq_ignore_ascii_case(s, kw),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn mark_cycle_from(mut r: VarResolver, target: str) {
+    let found: bool = false
+    for i in 0u64..r.visiting.len() {
+        let name_ref: view str = r.visiting[i]
+        if !found && name_ref == target {
+            found = true
+        }
+        if found {
+            let owned_name: str = name_ref.to_owned()
+            if !r.in_cycle.contains_str(owned_name) {
+                r.cyclic_vars.push(owned_name.clone())
+                r.in_cycle.insert(owned_name.clone(), true)
+            }
+            r.states.insert(move owned_name, STATE_INVALID)
+        }
+    }
+}
+
+/// Parse `var( <custom-property-name> [, <fallback>] )` arguments.
+/// Returns `.Some((var_name, has_fallback, fallback_start_idx))` or `.None` if syntactically invalid.
+priv fn parse_var_args(args: [ComponentValue]) -> Option<(str, bool, u64)> {
+    let n: u64 = args.len()
+    let pos: u64 = 0u64
+    while pos < n && args[pos].is_whitespace() {
+        pos += 1u64
+    }
+    if pos >= n {
+        return .None
+    }
+    let var_name: str = match args[pos] {
+        .Token(st) => match st.token {
+            .Ident(s) => {
+                if !is_valid_custom_property(s) {
+                    return .None
+                }
+                s.clone()
+            },
+            _ => return .None,
+        },
+        _ => return .None,
+    }
+    pos += 1u64
+    while pos < n && args[pos].is_whitespace() {
+        pos += 1u64
+    }
+    if pos >= n {
+        return .Some((var_name, false, n))
+    }
+    let is_comma: bool = match args[pos] {
+        .Token(st) => st.token is .Comma,
+        _ => false,
+    }
+    if !is_comma {
+        return .None
+    }
+    pos += 1u64
+    .Some((var_name, true, pos))
+}
+
+/// Resolve a named custom property in `r` with memoization and W3C §3 cycle detection.
+/// Returns `true` if `name` resolved to a valid value in `r.resolved`, `false` if guaranteed-invalid.
+priv fn resolve_named_var(mut r: VarResolver, name: str, depth: u64) -> bool {
+    if depth > MAX_VAR_DEPTH {
+        return false
+    }
+    let st: u8 = r.states.get_cloned_str(name) ?? STATE_UNVISITED
+    if st == STATE_VALID {
+        return true
+    }
+    if st == STATE_INVALID {
+        return false
+    }
+    if st == STATE_VISITING {
+        mark_cycle_from(mut r, name)
+        return false
+    }
+    let raw_opt: Option<Vec<ComponentValue>> = r.raw_vars.get_cloned_str(name)
+    let .Some(raw_vals) = raw_opt else {
+        return false
+    }
+
+    r.states.insert(name.clone(), STATE_VISITING)
+    r.visiting.push(name.clone())
+
+    let budget: u64 = MAX_VAR_EXPANDED_VALUES
+    let sub_res: Option<Vec<ComponentValue>> = substitute_values(mut r, raw_vals.view_of(), depth + 1u64, mut budget)
+
+    if r.visiting.len() > 0u64 {
+        r.visiting.truncate(r.visiting.len() - 1u64)
+    }
+
+    // Per W3C CSS Custom Properties Level 1 §3: any property participating in a cycle MUST compute
+    // to the guaranteed-invalid value, even if a fallback existed inside the cyclic definition.
+    if r.in_cycle.contains_str(name) {
+        r.states.insert(name.clone(), STATE_INVALID)
+        return false
+    }
+
+    match sub_res {
+        .Some(resolved_vals) => {
+            r.resolved.insert(name.clone(), move resolved_vals)
+            r.states.insert(name.clone(), STATE_VALID)
+            true
+        },
+        .None => {
+            r.states.insert(name.clone(), STATE_INVALID)
+            false
+        },
+    }
+}
+
+/// Recursively substitute `var(...)` across a slice of `ComponentValue`s, updating `budget`.
+/// Returns `.None` if any `var()` fails (undefined without fallback, invalid syntax, cycle, or budget exceeded).
+priv fn substitute_values(
+    mut r: VarResolver,
+    values: [ComponentValue],
+    depth: u64,
+    mut budget: u64,
+) -> Option<Vec<ComponentValue>> {
+    if depth > MAX_VAR_DEPTH {
+        return .None
+    }
+    let out: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(values.len())
+    for i in 0u64..values.len() {
+        let cv: view ComponentValue = values[i]
+        match cv {
+            .Token(st) => {
+                if budget == 0u64 {
+                    return .None
+                }
+                budget -= 1u64
+                out.push(.Token(st.clone()))
+            },
+            .SimpleBlock(sb) => {
+                if budget == 0u64 {
+                    return .None
+                }
+                budget -= 1u64
+                let .Some(inner) = substitute_values(mut r, sb.value.view_of(), depth + 1u64, mut budget) else {
+                    return .None
+                }
+                out.push(.SimpleBlock(SimpleBlock { kind: sb.kind, value: inner, span: sb.span }))
+            },
+            .Function(fb) => {
+                if std.text.eq_ignore_ascii_case(fb.name, "var") {
+                    let .Some((vname, has_fb, fb_start)) = parse_var_args(fb.value.view_of()) else {
+                        return .None
+                    }
+                    let ok: bool = resolve_named_var(mut r, vname, depth + 1u64)
+                    if ok {
+                        let .Some(repl) = r.resolved.get_cloned_str(vname) else {
+                            return .None
+                        }
+                        if repl.len() > budget {
+                            return .None
+                        }
+                        budget -= repl.len()
+                        for k in 0u64..repl.len() {
+                            out.push(repl[k].clone())
+                        }
+                    } else if has_fb {
+                        let fb_slice: [ComponentValue] = fb.value.view_of()[fb_start..fb.value.len()]
+                        let trimmed_fb: Vec<ComponentValue> = trim_component_values(fb_slice)
+                        let .Some(fb_resolved) = substitute_values(mut r, trimmed_fb.view_of(), depth + 1u64, mut budget) else {
+                            return .None
+                        }
+                        for k in 0u64..fb_resolved.len() {
+                            out.push(fb_resolved[k].clone())
+                        }
+                    } else {
+                        return .None
+                    }
+                } else {
+                    if budget == 0u64 {
+                        return .None
+                    }
+                    budget -= 1u64
+                    let .Some(inner) = substitute_values(mut r, fb.value.view_of(), depth + 1u64, mut budget) else {
+                        return .None
+                    }
+                    out.push(.Function(FunctionBlock { name: fb.name.clone(), value: inner, span: fb.span }))
+                }
+            },
+        }
+    }
+    .Some(out)
+}
+
+/// Resolve all W3C CSS Custom Properties (`--*`) and `var()` references in `decls` using
+/// `inherited` as the parent scope, returning both resolved declarations and diagnostics
+/// (`resolved_vars`, `cyclic_vars`, `invalidated_properties`).
+pub fn resolve_custom_properties_with_report(decls: [Declaration], inherited: VarMap) -> VarResolveResult {
+    let r: VarResolver = VarResolver.new()
+    let important_vars: std.SecureMap<str, bool> = std.SecureMap.with_key(default_var_sip_key())
+
+    // 1. Seed raw environment with inherited custom properties.
+    let inh_keys: [str] = inherited.inner.keys_view()
+    for i in 0u64..inh_keys.len() {
+        let k: str = inh_keys[i].clone()
+        if inherited.inner.get_cloned_str(k) is .Some(v) {
+            r.raw_vars.insert(move k, move v)
+        }
+    }
+
+    // 2. Apply local custom property declarations respecting `!important` cascade priority
+    //    and CSS-wide `initial` / `inherit` keywords.
+    for i in 0u64..decls.len() {
+        let d: view Declaration = decls[i]
+        if is_valid_custom_property(d.name) {
+            let already_imp: bool = important_vars.get_cloned_str(d.name) ?? false
+            if !already_imp || d.important {
+                if d.important {
+                    important_vars.insert(d.name.clone(), true)
+                }
+                if is_single_ident_keyword(d.value.view_of(), "initial") {
+                    let _ = r.raw_vars.remove(d.name)
+                } else if is_single_ident_keyword(d.value.view_of(), "inherit") {
+                    match inherited.inner.get_cloned_str(d.name) {
+                        .Some(inh_val) => r.raw_vars.insert(d.name.clone(), move inh_val),
+                        .None => {
+                            let _ = r.raw_vars.remove(d.name)
+                        },
+                    }
+                } else {
+                    r.raw_vars.insert(d.name.clone(), d.value.clone())
+                }
+            }
+        }
+    }
+
+    // 3. Eagerly resolve all custom properties in scope (detecting cycles across the full graph).
+    let all_var_names: Vec<str> = r.raw_vars.keys()
+    for i in 0u64..all_var_names.len() {
+        let _ = resolve_named_var(mut r, all_var_names[i], 0u64)
+    }
+
+    // 4. Resolve each declaration in `decls`.
+    let out_decls: Vec<Declaration> = Vec.with_capacity<Declaration>(decls.len())
+    let invalidated: Vec<str> = []
+    for i in 0u64..decls.len() {
+        let d: view Declaration = decls[i]
+        if is_valid_custom_property(d.name) {
+            match r.resolved.get_cloned_str(d.name) {
+                .Some(rv) => out_decls.push(Declaration {
+                    name: d.name.clone(),
+                    value: rv,
+                    important: d.important,
+                    span: d.span,
+                }),
+                .None => invalidated.push(d.name.clone()),
+            }
+        } else {
+            let budget: u64 = MAX_VAR_EXPANDED_VALUES
+            match substitute_values(mut r, d.value.view_of(), 0u64, mut budget) {
+                .Some(sub_val) => out_decls.push(Declaration {
+                    name: d.name.clone(),
+                    value: trim_component_values(sub_val.view_of()),
+                    important: d.important,
+                    span: d.span,
+                }),
+                .None => invalidated.push(d.name.clone()),
+            }
+        }
+    }
+
+    let resolved_vars: VarMap = VarMap { inner: r.resolved }
+    VarResolveResult {
+        declarations: out_decls,
+        resolved_vars,
+        cyclic_vars: r.cyclic_vars,
+        invalidated_properties: invalidated,
+    }
+}
+
+/// Resolve all W3C CSS Custom Properties (`--*`) and `var()` references in `decls` against
+/// `inherited` scope, returning the resolved declarations (omitting declarations invalidated
+/// at computed-value time due to missing variables, syntax errors, or cycles).
+pub fn resolve_custom_properties(decls: [Declaration], inherited: VarMap) -> Vec<Declaration> {
+    let VarResolveResult { declarations, .. } = resolve_custom_properties_with_report(decls, inherited)
+    declarations
+}

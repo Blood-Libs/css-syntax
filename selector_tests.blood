@@ -1,0 +1,156 @@
+/// Comprehensive W3C Selectors Level 4 parser, `An+B` microsyntax, CSS Nesting `&`,
+/// and official §16 `(a, b, c)` specificity tests.
+namespace css_syntax
+
+test "W3C Selectors Level 4 §16 official specificity vectors" {
+    assert specificity_of("*")? == Specificity.new(0u32, 0u32, 0u32)
+    assert specificity_of("li")? == Specificity.new(0u32, 0u32, 1u32)
+    assert specificity_of("ul li")? == Specificity.new(0u32, 0u32, 2u32)
+    assert specificity_of("ul ol+li")? == Specificity.new(0u32, 0u32, 3u32)
+    assert specificity_of("h1 + *[rel=up]")? == Specificity.new(0u32, 1u32, 1u32)
+    assert specificity_of("ul ol li.red")? == Specificity.new(0u32, 1u32, 3u32)
+    assert specificity_of("li.red.level")? == Specificity.new(0u32, 2u32, 1u32)
+    assert specificity_of("#x34y")? == Specificity.new(1u32, 0u32, 0u32)
+    assert specificity_of("#s12:not(FOO)")? == Specificity.new(1u32, 0u32, 1u32)
+
+    // Selectors Level 4 functional pseudo-classes (:where, :is, :not, :has, :nth-child(... of S))
+    assert specificity_of(":where(#a, .b)")? == Specificity.new(0u32, 0u32, 0u32)
+    assert specificity_of("div:where(#a, .b.c)")? == Specificity.new(0u32, 0u32, 1u32)
+    assert specificity_of(":is(#a, .b)")? == Specificity.new(1u32, 0u32, 0u32)
+    assert specificity_of(":is(.a, .b.c, span)")? == Specificity.new(0u32, 2u32, 0u32)
+    assert specificity_of("div:not(.foo, #bar)")? == Specificity.new(1u32, 0u32, 1u32)
+    assert specificity_of("li:nth-child(2n+1 of .featured)")? == Specificity.new(0u32, 2u32, 1u32)
+    assert specificity_of("li:nth-last-child(even of #hero, .card)")? == Specificity.new(1u32, 1u32, 1u32)
+    assert specificity_of("div:has(> img.thumb, + p#lead)")? == Specificity.new(1u32, 0u32, 2u32)
+
+    // Pseudo-elements (both `::before` and CSS2 legacy `:before`) count in column `c`.
+    assert specificity_of("a::before")? == Specificity.new(0u32, 0u32, 2u32)
+    assert specificity_of("a:after")? == Specificity.new(0u32, 0u32, 2u32)
+    assert specificity_of("x-btn::part(label)")? == Specificity.new(0u32, 0u32, 2u32)
+
+    // Lexicographic `Ord` comparison on Specificity.
+    assert Specificity.new(1u32, 0u32, 0u32) > Specificity.new(0u32, 99u32, 99u32)
+    assert Specificity.new(0u32, 2u32, 0u32) > Specificity.new(0u32, 1u32, 50u32)
+    assert Specificity.new(0u32, 0u32, 1u32) > Specificity.zero()
+}
+
+test "selector parser handles all 7 attribute operators, case flags, combinators, and &" {
+    let list: SelectorList = parse_selector_list(
+        "a[disabled][href=\"https://x\" i][class~=\"btn\"][lang|=\"en\"][src^=\"/\" s][href$=\".pdf\"][title*=\"css\"] > span + em ~ i"
+    )?
+    assert list.selectors.len() == 1u64
+    let sel: view ComplexSelector = list.selectors[0u64]
+    assert sel.head.parts.len() == 8u64
+    assert sel.head.parts[0u64] == .Type("a")
+    assert sel.head.parts[1u64] == .Attribute { name: "disabled", op: .Exists, value: .None, case_insensitive: false }
+    assert sel.head.parts[2u64] == .Attribute { name: "href", op: .Eq, value: .Some("https://x"), case_insensitive: true }
+    assert sel.head.parts[3u64] == .Attribute { name: "class", op: .Includes, value: .Some("btn"), case_insensitive: false }
+    assert sel.head.parts[4u64] == .Attribute { name: "lang", op: .DashMatch, value: .Some("en"), case_insensitive: false }
+    assert sel.head.parts[5u64] == .Attribute { name: "src", op: .Prefix, value: .Some("/"), case_insensitive: false }
+    assert sel.head.parts[6u64] == .Attribute { name: "href", op: .Suffix, value: .Some(".pdf"), case_insensitive: false }
+    assert sel.head.parts[7u64] == .Attribute { name: "title", op: .Substring, value: .Some("css"), case_insensitive: false }
+
+    assert sel.tail.len() == 3u64
+    assert sel.tail[0u64].combinator == .Child
+    assert sel.tail[1u64].combinator == .NextSibling
+    assert sel.tail[2u64].combinator == .SubsequentSibling
+    assert sel.specificity() == Specificity.new(0u32, 7u32, 4u32)
+
+    // CSS Nesting `&` specificity inherits parent selector specificity.
+    let nested: ComplexSelector = parse_complex_selector("&.active > span")?
+    assert nested.head.parts[0u64] == .Nesting
+    assert nested.specificity() == Specificity.new(0u32, 1u32, 1u32)
+    let parent_spec: Specificity = specificity_of("#sidebar, .nav")?
+    assert nested.specificity_with_parent(parent_spec) == Specificity.new(1u32, 1u32, 1u32)
+}
+
+test "forgiving selector lists in :is() and :where() vs strict :not()" {
+    let forgiving: SelectorList = parse_selector_list(":is(.valid, #123bad, #good)")?
+    assert forgiving.max_specificity() == Specificity.new(1u32, 0u32, 0u32)
+
+    let forgiving_w: SelectorList = parse_selector_list(":where($$invalid, .ok)")?
+    assert forgiving_w.max_specificity() == Specificity.zero()
+
+    let strict_not: Result<SelectorList, CssError> = try parse_selector_list(":not(#123bad)")
+    assert strict_not.is_err()
+}
+
+test "An+B parser and 1-based index matcher cover all W3C §6 forms and reject invalid syntax" {
+    assert parse_an_plus_b("odd")? == AnPlusB.new(2i32, 1i32)
+    assert parse_an_plus_b("ODD")? == AnPlusB.new(2i32, 1i32)
+    assert parse_an_plus_b("even")? == AnPlusB.new(2i32, 0i32)
+    assert parse_an_plus_b("  EVEN  ")? == AnPlusB.new(2i32, 0i32)
+    assert parse_an_plus_b("2n+1")? == AnPlusB.new(2i32, 1i32)
+    assert parse_an_plus_b("2n + 1")? == AnPlusB.new(2i32, 1i32)
+    assert parse_an_plus_b("2n+ 1")? == AnPlusB.new(2i32, 1i32)
+    assert parse_an_plus_b("2n +1")? == AnPlusB.new(2i32, 1i32)
+    assert parse_an_plus_b("-n+3")? == AnPlusB.new(-1i32, 3i32)
+    assert parse_an_plus_b("-n + 3")? == AnPlusB.new(-1i32, 3i32)
+    assert parse_an_plus_b("3n-1")? == AnPlusB.new(3i32, -1i32)
+    assert parse_an_plus_b("3n - 1")? == AnPlusB.new(3i32, -1i32)
+    assert parse_an_plus_b("5")? == AnPlusB.new(0i32, 5i32)
+    assert parse_an_plus_b("+5")? == AnPlusB.new(0i32, 5i32)
+    assert parse_an_plus_b("-3")? == AnPlusB.new(0i32, -3i32)
+    assert parse_an_plus_b("n")? == AnPlusB.new(1i32, 0i32)
+    assert parse_an_plus_b("+n")? == AnPlusB.new(1i32, 0i32)
+    assert parse_an_plus_b("-n")? == AnPlusB.new(-1i32, 0i32)
+    assert parse_an_plus_b("2N")? == AnPlusB.new(2i32, 0i32)
+
+    // Matcher verification (1-based indices).
+    let odd_p: AnPlusB = parse_an_plus_b("odd")?
+    assert odd_p.matches(1i32) && !odd_p.matches(2i32) && odd_p.matches(3i32) && !odd_p.matches(0i32)
+    let first3: AnPlusB = parse_an_plus_b("-n+3")?
+    assert first3.matches(1i32) && first3.matches(2i32) && first3.matches(3i32) && !first3.matches(4i32)
+    let step3: AnPlusB = parse_an_plus_b("3n-1")?
+    assert !step3.matches(1i32) && step3.matches(2i32) && !step3.matches(3i32) && !step3.matches(4i32) && step3.matches(5i32)
+    let fifth: AnPlusB = parse_an_plus_b("5")?
+    assert !fifth.matches(4i32) && fifth.matches(5i32) && !fifth.matches(6i32)
+
+    // Invalid An+B forms must fail cleanly.
+    assert (try parse_an_plus_b("")).is_err()
+    assert (try parse_an_plus_b("   ")).is_err()
+    assert (try parse_an_plus_b("2 n + 1")).is_err()
+    assert (try parse_an_plus_b("+ 2n")).is_err()
+    assert (try parse_an_plus_b("2n++1")).is_err()
+    assert (try parse_an_plus_b("2n + -1")).is_err()
+    assert (try parse_an_plus_b("2n+1 extra")).is_err()
+    assert (try parse_an_plus_b("abc")).is_err()
+    assert (try parse_an_plus_b("999999999999999999n")).is_err()
+}
+
+test "selector parser rejects invalid selectors cleanly" {
+    assert (try parse_selector_list("")).is_err()
+    assert (try parse_selector_list("   ")).is_err()
+    assert (try parse_selector_list("#123")).is_err()
+    assert (try parse_selector_list("div >")).is_err()
+    assert (try parse_selector_list("div > > p")).is_err()
+    assert (try parse_selector_list("a, ")).is_err()
+    assert (try parse_selector_list(", a")).is_err()
+    assert (try parse_selector_list("a[=foo]")).is_err()
+    assert (try parse_selector_list("a[]")).is_err()
+    assert (try parse_selector_list("a:")).is_err()
+    assert (try parse_selector_list("a::")).is_err()
+}
+
+test "selector parser supports namespaces, :nth-of-type, :lang, :dir, ::slotted, and max_depth guard" {
+    assert specificity_of("svg|rect")? == Specificity.new(0u32, 0u32, 1u32)
+    assert specificity_of("*|*")? == Specificity.zero()
+    assert specificity_of("|div[xml|lang=\"en\"]")? == Specificity.new(0u32, 1u32, 1u32)
+    assert specificity_of("p:nth-of-type(3n-1):lang(pt-BR):dir(ltr)")? == Specificity.new(0u32, 3u32, 1u32)
+    assert specificity_of("::slotted(.item)")? == Specificity.new(0u32, 1u32, 1u32)
+
+    // Pathological `:is(:is(:is(...)))` beyond `DEFAULT_MAX_DEPTH` returns `MaxDepthExceeded`, never traps.
+    let deep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(400u64)
+    for _ in 0u64..80u64 {
+        deep.push_str(":is(")
+    }
+    deep.push_str("div")
+    for _ in 0u64..80u64 {
+        deep.push_byte(')')
+    }
+    let res: Result<SelectorList, CssError> = try parse_selector_list(deep.to_str() ?? "")
+    assert res.is_err()
+    if res is .Err(err) {
+        assert err.format().len() > 0u64
+    }
+}

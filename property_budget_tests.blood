@@ -1,0 +1,280 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `is_valid_css_ident`,
+/// `is_valid_custom_property`, and `parse_an_plus_b`, plus `std.Tape` property & fuzz tests
+/// (minify idempotence, `format_css` -> `parse_stylesheet` round-trip, specificity consistency,
+/// `An+B` round-trip, and arbitrary `[u8]` trap-free fuzzing across all entry points).
+namespace css_syntax
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validators_and_anb_happy() -> bool fails { CssError } {
+    let ok_id1: bool = is_valid_css_ident("background-color")
+    let ok_id2: bool = is_valid_css_ident("-webkit-line-clamp")
+    let ok_id3: bool = is_valid_css_ident("--surface-200")
+    let ok_id4: bool = is_valid_css_ident("\\31 a-escaped")
+    let ok_id5: bool = is_valid_css_ident("botão")
+
+    let ok_cp1: bool = is_valid_custom_property("--primary")
+    let ok_cp2: bool = is_valid_custom_property("--gap-2x")
+    let ok_cp3: bool = is_valid_custom_property("--\\31 a")
+
+    let p1: AnPlusB = parse_an_plus_b("odd")?
+    let p2: AnPlusB = parse_an_plus_b("EVEN")?
+    let p3: AnPlusB = parse_an_plus_b("2n+1")?
+    let p4: AnPlusB = parse_an_plus_b("-n + 3")?
+    let p5: AnPlusB = parse_an_plus_b("3n - 1")?
+    let p6: AnPlusB = parse_an_plus_b("5")?
+    let p7: AnPlusB = parse_an_plus_b("+n")?
+
+    ok_id1 && ok_id2 && ok_id3 && ok_id4 && ok_id5
+        && ok_cp1 && ok_cp2 && ok_cp3
+        && p1.a == 2i32 && p1.b == 1i32
+        && p2.a == 2i32 && p2.b == 0i32
+        && p3.a == 2i32 && p3.b == 1i32
+        && p4.a == -1i32 && p4.b == 3i32
+        && p5.a == 3i32 && p5.b == -1i32
+        && p6.a == 0i32 && p6.b == 5i32
+        && p7.a == 1i32 && p7.b == 0i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validators_and_anb_error_paths() -> bool {
+    let b1: bool = !is_valid_css_ident("")
+    let b2: bool = !is_valid_css_ident("123px")
+    let b3: bool = !is_valid_css_ident("-")
+    let b4: bool = !is_valid_css_ident("a b")
+    let b5: bool = !is_valid_css_ident("bad\\")
+
+    let c1: bool = !is_valid_custom_property("--")
+    let c2: bool = !is_valid_custom_property("-foo")
+    let c3: bool = !is_valid_custom_property("color")
+    let c4: bool = !is_valid_custom_property("--a b")
+
+    let e1: Result<AnPlusB, CssError> = try parse_an_plus_b("")
+    let e2: Result<AnPlusB, CssError> = try parse_an_plus_b("2 n + 1")
+    let e3: Result<AnPlusB, CssError> = try parse_an_plus_b("2n++1")
+    let e4: Result<AnPlusB, CssError> = try parse_an_plus_b("999999999999999999n")
+
+    b1 && b2 && b3 && b4 && b5
+        && c1 && c2 && c3 && c4
+        && e1.is_err() && e2.is_err() && e3.is_err() && e4.is_err()
+}
+
+test "budget: is_valid_css_ident, is_valid_custom_property, and parse_an_plus_b execute with 0 heap allocs" {
+    assert zero_alloc_validators_and_anb_happy()?
+    assert zero_alloc_validators_and_anb_error_paths()
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_ident(mut t: std.Tape) -> str {
+    let names: [str; 8] = ["div", "span", "card", "btn", "nav", "item", "header", "footer"]
+    names[t.pick(8u64)].clone()
+}
+
+priv fn draw_prop(mut t: std.Tape) -> str {
+    let props: [str; 8] = ["color", "margin", "padding", "width", "opacity", "display", "gap", "--token"]
+    props[t.pick(8u64)].clone()
+}
+
+priv fn draw_val(mut t: std.Tape) -> str {
+    let vals: [str; 10] = [
+        "#aabbcc",
+        "#11223344",
+        "0px",
+        "0em 10px",
+        "calc(100% - 20px)",
+        "calc(0px + 1rem)",
+        "1.5rem",
+        "flex",
+        "rgb(10, 20, 30)",
+        "var(--token, 8px)",
+    ]
+    vals[t.pick(10u64)].clone()
+}
+
+priv fn draw_selector_str(mut t: std.Tape) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let count: u64 = 1u64 + t.pick(3u64)
+    for idx in 0u64..count {
+        if idx > 0u64 {
+            out.push_str(", ")
+        }
+        let segs: u64 = 1u64 + t.pick(3u64)
+        for s in 0u64..segs {
+            if s > 0u64 {
+                let c: u64 = t.pick(4u64)
+                if c == 0u64 { out.push_str(" ") }
+                else if c == 1u64 { out.push_str(" > ") }
+                else if c == 2u64 { out.push_str(" + ") }
+                else { out.push_str(" ~ ") }
+            }
+            let kind: u64 = t.pick(6u64)
+            if kind == 0u64 {
+                out.push_str(draw_ident(mut t))
+            } else if kind == 1u64 {
+                out.push_byte('.')
+                out.push_str(draw_ident(mut t))
+            } else if kind == 2u64 {
+                out.push_byte('#')
+                out.push_str(draw_ident(mut t))
+            } else if kind == 3u64 {
+                out.push_str(draw_ident(mut t))
+                out.push_byte('.')
+                out.push_str(draw_ident(mut t))
+            } else if kind == 4u64 {
+                out.push_str("[data-")
+                out.push_str(draw_ident(mut t))
+                out.push_str("=\"ok\"]")
+            } else {
+                out.push_str(draw_ident(mut t))
+                out.push_str(":hover")
+            }
+        }
+    }
+    out.to_str() ?? "div"
+}
+
+priv fn draw_stylesheet_str(mut t: std.Tape) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if t.pick(2u64) == 1u64 {
+        out.push_str("/*! license */ ")
+    }
+    let rules_n: u64 = 1u64 + t.pick(4u64)
+    for _ in 0u64..rules_n {
+        if t.pick(4u64) == 0u64 {
+            out.push_str("/* comment */ ")
+        }
+        let kind: u64 = t.pick(3u64)
+        if kind == 0u64 {
+            out.push_str("@media screen and (min-width: 600px) { ")
+            out.push_str(draw_selector_str(mut t))
+            out.push_str(" { ")
+            out.push_str(draw_prop(mut t))
+            out.push_str(": ")
+            out.push_str(draw_val(mut t))
+            out.push_str("; } }\n")
+        } else {
+            out.push_str(draw_selector_str(mut t))
+            out.push_str(" {\n")
+            let dn: u64 = 1u64 + t.pick(3u64)
+            for _ in 0u64..dn {
+                out.push_str("  ")
+                out.push_str(draw_prop(mut t))
+                out.push_str(": ")
+                out.push_str(draw_val(mut t))
+                if t.pick(4u64) == 0u64 {
+                    out.push_str(" !important")
+                }
+                out.push_str(";\n")
+            }
+            out.push_str("}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn draw_css_fuzz_ascii(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet: [u8] = "abc0123456789 \t\n\r/*\"'\\:#.;,(){}[]+-~>*&!@%$$"
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alphabet[t.pick(alphabet.len())])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+// --- Property & Fuzz Tests (`std.Tape`) ---
+
+test "property: minify_css is strictly idempotent on structured stylesheets" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let css: str = draw_stylesheet_str(mut t)
+    let m1: str = minify_css(css)
+    let m2: str = minify_css(m1)
+    assert m1 == m2
+}
+
+test "property: minify_css is strictly idempotent on arbitrary CSS-alphabet fuzz strings" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: str = draw_css_fuzz_ascii(mut t, 80u64)
+    let m1: str = minify_css(raw)
+    let m2: str = minify_css(m1)
+    assert m1 == m2
+}
+
+test "property: format_css -> parse_stylesheet preserves rule and declaration counts and stabilizes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let css: str = draw_stylesheet_str(mut t)
+    let s1: Stylesheet = parse_stylesheet(css)
+    let f1: str = format_css(s1, 2u64)
+    let s2: Stylesheet = parse_stylesheet(f1)
+    let f2: str = format_css(s2, 2u64)
+    assert s1.rule_count() == s2.rule_count()
+    assert s1.declaration_count() == s2.declaration_count()
+    assert f1 == f2
+}
+
+test "property: selector specificity consistency (:where == 0, :is == max, format round-trip)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let sel_str: str = draw_selector_str(mut t)
+    let list: SelectorList = parse_selector_list(sel_str)?
+    let max_sp: Specificity = list.max_specificity()
+    let all_sp: Vec<Specificity> = list.specificities()
+    assert all_sp.len() == list.selectors.len()
+    for i in 0u64..all_sp.len() {
+        assert max_sp >= all_sp[i]
+    }
+    // Formatting and re-parsing preserves exact max specificity.
+    let reparsed: SelectorList = parse_selector_list(list.format())?
+    assert reparsed.max_specificity() == max_sp
+
+    // `:where(S)` ALWAYS collapses specificity to `(0, 0, 0)`.
+    let where_spec: Specificity = specificity_of(":where(${sel_str})")?
+    assert where_spec == Specificity.zero()
+
+    // `:is(S)` ALWAYS matches `S.max_specificity()`.
+    let is_spec: Specificity = specificity_of(":is(${sel_str})")?
+    assert is_spec == max_sp
+}
+
+test "property: AnPlusB format -> parse_an_plus_b round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a: i32 = t.pick(21u64).to_i32() - 10i32
+    let b: i32 = t.pick(21u64).to_i32() - 10i32
+    let p: AnPlusB = AnPlusB.new(a, b)
+    let formatted: str = p.format()
+    let parsed: AnPlusB = parse_an_plus_b(formatted)?
+    assert parsed == p
+}
+
+test "fuzz: arbitrary raw [u8] never traps across tokenizer, parser, selector, minifier, formatter, JSON, and vars" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = draw_raw_bytes(mut t, 96u64)
+    let pre: str = preprocess_css_bytes(raw.view_of())
+    let _ = is_valid_css_ident(pre)
+    let _ = is_valid_custom_property(pre)
+    let tok_res: TokenizeResult = tokenize_bytes_full(raw.view_of())
+    let _ = tokens_to_json(tok_res.tokens.view_of())
+
+    let parse_res: ParseResult = parse_stylesheet_bytes_with_options(raw.view_of(), ParseOptions.default())
+    let pretty: str = format_css(parse_res.stylesheet, 2u64)
+    let _ = to_json(parse_res.stylesheet)
+    let m1: str = minify_css(pre)
+    let m2: str = minify_css(m1)
+    assert m1 == m2
+
+    let _ = try parse_selector_list(pre)
+    let _ = try parse_an_plus_b(pre)
+
+    let decls: Vec<Declaration> = parse_declaration_list(pretty)
+    let _ = resolve_custom_properties_with_report(decls.view_of(), VarMap.new())
+}

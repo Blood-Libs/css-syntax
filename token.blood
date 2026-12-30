@@ -1,0 +1,344 @@
+/// W3C CSS Syntax Module Level 3 (§4) token types, spanned tokens,
+/// license comment records, and CSSOM-compliant token serialization.
+namespace css_syntax
+
+/// All 24 official W3C CSS Syntax Module Level 3 (§4) token types.
+@derive(Eq, Show)
+pub enum CssToken {
+    /// `<ident-token>` (e.g. `color`, `-webkit-box`, `--accent`).
+    Ident(str),
+    /// `<function-token>` (name without trailing `(`, e.g. `rgb`, `calc`, `var`).
+    Function(str),
+    /// `<at-keyword-token>` (name without leading `@`, e.g. `media`, `keyframes`).
+    AtKeyword(str),
+    /// `<hash-token>` (`value` without leading `#`; `is_id == true` iff `value` is a valid ident).
+    Hash { pub value: str, pub is_id: bool },
+    /// `<string-token>` (decoded string contents without enclosing quotes).
+    String(str),
+    /// `<bad-string-token>` (unclosed string interrupted by an unescaped newline).
+    BadString,
+    /// `<url-token>` (decoded unquoted URL value).
+    Url(str),
+    /// `<bad-url-token>` (malformed unquoted `url(...)`).
+    BadUrl,
+    /// `<delim-token>` (single Unicode scalar value).
+    Delim(u32),
+    /// `<number-token>` (`value` parsed as `f64`, `is_int` per §4.3.12, exact `raw` text).
+    Number { pub value: f64, pub is_int: bool, pub raw: str },
+    /// `<percentage-token>` (`value` parsed as `f64`, `raw` numeric text without `%`).
+    Percentage { pub value: f64, pub raw: str },
+    /// `<dimension-token>` (`value` parsed as `f64`, `is_int`, decoded `unit`, `raw` numeric text).
+    Dimension { pub value: f64, pub is_int: bool, pub unit: str, pub raw: str },
+    /// `<whitespace-token>` (one or more space/tab/newline characters).
+    Whitespace,
+    /// `<CDO-token>` (`<!--`).
+    Cdo,
+    /// `<CDC-token>` (`-->`).
+    Cdc,
+    /// `<colon-token>` (`:`).
+    Colon,
+    /// `<semicolon-token>` (`;`).
+    Semicolon,
+    /// `<comma-token>` (`,`).
+    Comma,
+    /// `<[-token>` (`[`).
+    LeftSquare,
+    /// `<]-token>` (`]`).
+    RightSquare,
+    /// `<(-token>` (`(`).
+    LeftParen,
+    /// `<)-token>` (`)`).
+    RightParen,
+    /// `<{-token>` (`{`).
+    LeftCurly,
+    /// `<}-token>` (`}`).
+    RightCurly,
+}
+
+/// A `CssToken` paired with its exact half-open byte `Span` in the original input.
+@derive(Eq, Show)
+pub struct SpannedToken {
+    pub token: CssToken,
+    pub span: Span,
+}
+
+/// Construct a `SpannedToken`.
+pub fn SpannedToken.new(move token: CssToken, span: Span) -> SpannedToken {
+    SpannedToken { token, span }
+}
+
+/// A preserved CSS license comment (`/*! ... */`) associated with the token index where it occurred.
+@derive(Eq, Show)
+pub struct LicenseComment {
+    /// Index in `TokenizeResult.tokens` immediately following this comment.
+    pub token_index: u64,
+    /// Exact byte span of the `/*! ... */` comment in the original source.
+    pub span: Span,
+    /// Complete comment text including `/*!` and `*/`.
+    pub text: str,
+}
+
+/// Full output of tokenizing a CSS source stream, including warnings and license comments.
+@derive(Eq, Show)
+pub struct TokenizeResult {
+    pub tokens: Vec<SpannedToken>,
+    pub warnings: Vec<CssWarning>,
+    pub license_comments: Vec<LicenseComment>,
+}
+
+/// Return the canonical W3C CSS Syntax Level 3 token kind name.
+pub fn CssToken.kind_name(t: CssToken) -> str {
+    match t {
+        .Ident(_) => "ident",
+        .Function(_) => "function",
+        .AtKeyword(_) => "at-keyword",
+        .Hash { .. } => "hash",
+        .String(_) => "string",
+        .BadString => "bad-string",
+        .Url(_) => "url",
+        .BadUrl => "bad-url",
+        .Delim(_) => "delim",
+        .Number { .. } => "number",
+        .Percentage { .. } => "percentage",
+        .Dimension { .. } => "dimension",
+        .Whitespace => "whitespace",
+        .Cdo => "cdo",
+        .Cdc => "cdc",
+        .Colon => "colon",
+        .Semicolon => "semicolon",
+        .Comma => "comma",
+        .LeftSquare => "left-square",
+        .RightSquare => "right-square",
+        .LeftParen => "left-paren",
+        .RightParen => "right-paren",
+        .LeftCurly => "left-curly",
+        .RightCurly => "right-curly",
+    }
+}
+
+/// True if `t` is a `Whitespace` token.
+pub fn CssToken.is_whitespace(t: CssToken) -> bool {
+    t is .Whitespace
+}
+
+/// Encode a single Unicode scalar `cp` into `out` as valid UTF-8 (substituting U+FFFD for surrogates / > 0x10FFFF).
+pub fn push_utf8_scalar(mut out: std.bytes.Bytes, cp_in: u32) {
+    let cp: u32 = if cp_in > 0x10FFFFu32 || (cp_in >= 0xD800u32 && cp_in <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        cp_in
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn push_lower_hex_u32(mut out: std.bytes.Bytes, val: u32) {
+    let digits: [u8] = "0123456789abcdef"
+    let scratch: [u8; 8] = [0u8; 8]
+    let count: u64 = 0u64
+    let v: u32 = val
+    if v == 0u32 {
+        out.push_byte('0')
+        return
+    }
+    while v > 0u32 && count < 8u64 {
+        scratch[count] = digits[(v & 0xFu32).to_u64()]
+        v = v >> 4u32
+        count += 1u64
+    }
+    let idx: u64 = count
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_byte(scratch[idx])
+    }
+}
+
+/// Write a CSSOM §2.1 serialized CSS identifier into `out`.
+pub fn write_escaped_ident(mut out: std.bytes.Bytes, ident: str) {
+    let n: u64 = ident.len()
+    let i: u64 = 0u64
+    let cp_idx: u64 = 0u64
+    let first_is_dash: bool = false
+    let only_one_dash: bool = n == 1u64 && ident.byte(0u64) == '-'
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(ident, i, n)
+        if d.len == 0u64 { break }
+        let cp: u32 = d.c
+        if cp_idx == 0u64 && cp == 0x2Du32 {
+            first_is_dash = true
+        }
+        if cp == 0u32 {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+        } else if (cp >= 0x01u32 && cp <= 0x1Fu32) || cp == 0x7Fu32 {
+            out.push_byte('\\')
+            push_lower_hex_u32(mut out, cp)
+            out.push_byte(' ')
+        } else if (cp_idx == 0u64 && cp >= 0x30u32 && cp <= 0x39u32)
+            || (cp_idx == 1u64 && first_is_dash && cp >= 0x30u32 && cp <= 0x39u32) {
+            out.push_byte('\\')
+            push_lower_hex_u32(mut out, cp)
+            out.push_byte(' ')
+        } else if cp_idx == 0u64 && only_one_dash {
+            out.push_byte('\\')
+            out.push_byte('-')
+        } else if cp >= 0x80u32
+            || cp == 0x2Du32
+            || cp == 0x5Fu32
+            || (cp >= 0x30u32 && cp <= 0x39u32)
+            || (cp >= 0x41u32 && cp <= 0x5Au32)
+            || (cp >= 0x61u32 && cp <= 0x7Au32) {
+            push_utf8_scalar(mut out, cp)
+        } else {
+            out.push_byte('\\')
+            push_utf8_scalar(mut out, cp)
+        }
+        i += d.len
+        cp_idx += 1u64
+    }
+}
+
+/// Write an unrestricted `<hash-token>` body (where leading digits are legal without escaping).
+pub fn write_escaped_hash_unrestricted(mut out: std.bytes.Bytes, value: str) {
+    let n: u64 = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(value, i, n)
+        if d.len == 0u64 { break }
+        let cp: u32 = d.c
+        if cp == 0u32 {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+        } else if (cp >= 0x01u32 && cp <= 0x1Fu32) || cp == 0x7Fu32 {
+            out.push_byte('\\')
+            push_lower_hex_u32(mut out, cp)
+            out.push_byte(' ')
+        } else if cp >= 0x80u32
+            || cp == 0x2Du32
+            || cp == 0x5Fu32
+            || (cp >= 0x30u32 && cp <= 0x39u32)
+            || (cp >= 0x41u32 && cp <= 0x5Au32)
+            || (cp >= 0x61u32 && cp <= 0x7Au32) {
+            push_utf8_scalar(mut out, cp)
+        } else {
+            out.push_byte('\\')
+            push_utf8_scalar(mut out, cp)
+        }
+        i += d.len
+    }
+}
+
+/// Write a CSSOM §2.1 double-quoted CSS string literal into `out`.
+pub fn write_escaped_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(s, i, n)
+        if d.len == 0u64 { break }
+        let cp: u32 = d.c
+        if cp == 0u32 {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+        } else if (cp >= 0x01u32 && cp <= 0x1Fu32) || cp == 0x7Fu32 {
+            out.push_byte('\\')
+            push_lower_hex_u32(mut out, cp)
+            out.push_byte(' ')
+        } else if cp == 0x22u32 || cp == 0x5Cu32 {
+            out.push_byte('\\')
+            out.push_byte(cp.to_u8())
+        } else {
+            push_utf8_scalar(mut out, cp)
+        }
+        i += d.len
+    }
+    out.push_byte('"')
+}
+
+/// True if `url` can be safely emitted as an unquoted `url(...)` token without escaping/quoting.
+priv fn is_plain_unquoted_url(url: str) -> bool {
+    let n: u64 = url.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = url.byte(i)
+        if b <= 0x20u8 || b == '"' || b == '\'' || b == '(' || b == ')' || b == '\\' || b == 0x7Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Write a canonical CSS representation of a single `CssToken` into `out`.
+pub fn write_css_token(mut out: std.bytes.Bytes, tok: CssToken) {
+    match tok {
+        .Ident(s) => write_escaped_ident(mut out, s),
+        .Function(name) => {
+            write_escaped_ident(mut out, name)
+            out.push_byte('(')
+        },
+        .AtKeyword(name) => {
+            out.push_byte('@')
+            write_escaped_ident(mut out, name)
+        },
+        .Hash { value, is_id } => {
+            out.push_byte('#')
+            if is_id {
+                write_escaped_ident(mut out, value)
+            } else {
+                write_escaped_hash_unrestricted(mut out, value)
+            }
+        },
+        .String(s) => write_escaped_string(mut out, s),
+        .BadString => out.push_str("\"\""),
+        .Url(u) => {
+            out.push_str("url(")
+            if is_plain_unquoted_url(u) {
+                out.push_str(u)
+            } else {
+                write_escaped_string(mut out, u)
+            }
+            out.push_byte(')')
+        },
+        .BadUrl => out.push_str("url()"),
+        .Delim(cp) => push_utf8_scalar(mut out, cp),
+        .Number { raw, .. } => out.push_str(raw),
+        .Percentage { raw, .. } => {
+            out.push_str(raw)
+            out.push_byte('%')
+        },
+        .Dimension { raw, unit, .. } => {
+            out.push_str(raw)
+            write_escaped_ident(mut out, unit)
+        },
+        .Whitespace => out.push_byte(' '),
+        .Cdo => out.push_str("<!--"),
+        .Cdc => out.push_str("-->"),
+        .Colon => out.push_byte(':'),
+        .Semicolon => out.push_byte(';'),
+        .Comma => out.push_byte(','),
+        .LeftSquare => out.push_byte('['),
+        .RightSquare => out.push_byte(']'),
+        .LeftParen => out.push_byte('('),
+        .RightParen => out.push_byte(')'),
+        .LeftCurly => out.push_byte('{'),
+        .RightCurly => out.push_byte('}'),
+    }
+}
+
+/// Serialize a single `CssToken` to its canonical CSS string.
+pub fn CssToken.to_css(tok: CssToken) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    write_css_token(mut out, tok)
+    out.to_str() ?? ""
+}

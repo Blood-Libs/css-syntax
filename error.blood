@@ -1,0 +1,107 @@
+/// Span, error, and tolerant-recovery warning types for `css_syntax`.
+namespace css_syntax
+
+/// Half-open byte span `[start, end)` into the original CSS source input.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Construct a byte span `[start, end)`.
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Byte length of the span (`end - start`, or `0` if inverted).
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True when the span covers zero bytes.
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Merge two spans into their enclosing bounding span.
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let start: u64 = if a.start <= b.start { a.start } else { b.start }
+    let end: u64 = if a.end >= b.end { a.end } else { b.end }
+    Span { start, end }
+}
+
+/// Strict parsing errors returned by selector, `An+B`, and strict value parsers.
+@derive(Copy, Eq, Show)
+pub enum CssError {
+    /// Selector input is empty or contains only whitespace.
+    EmptySelector,
+    /// Malformed CSS selector syntax at byte offset `at`.
+    InvalidSelector { pub at: u64 },
+    /// Malformed `An+B` microsyntax at byte offset `at`.
+    InvalidAnPlusB { pub at: u64 },
+    /// Malformed attribute selector `[...]` at byte offset `at`.
+    InvalidAttributeSelector { pub at: u64 },
+    /// Malformed pseudo-class or pseudo-element at byte offset `at`.
+    InvalidPseudoSelector { pub at: u64 },
+    /// Nesting depth exceeded `limit` at byte offset `at`.
+    MaxDepthExceeded { pub limit: u64, pub at: u64 },
+    /// Unexpected token encountered at byte offset `at`.
+    UnexpectedToken { pub at: u64 },
+    /// Unexpected end of input at byte offset `at`.
+    UnexpectedEof { pub at: u64 },
+    /// Cyclic custom property reference detected at byte offset `at`.
+    CyclicCustomProperty { pub at: u64 },
+}
+
+/// Format a `CssError` into a human-readable diagnostic message.
+pub fn CssError.format(e: CssError) -> str {
+    match e {
+        .EmptySelector => "empty CSS selector",
+        .InvalidSelector { at } => "invalid CSS selector at byte offset ${at}",
+        .InvalidAnPlusB { at } => "invalid An+B expression at byte offset ${at}",
+        .InvalidAttributeSelector { at } => "invalid attribute selector at byte offset ${at}",
+        .InvalidPseudoSelector { at } => "invalid pseudo-class or pseudo-element at byte offset ${at}",
+        .MaxDepthExceeded { limit, at } => "maximum CSS nesting depth (${limit}) exceeded at byte offset ${at}",
+        .UnexpectedToken { at } => "unexpected CSS token at byte offset ${at}",
+        .UnexpectedEof { at } => "unexpected end of CSS input at byte offset ${at}",
+        .CyclicCustomProperty { at } => "cyclic CSS custom property reference at byte offset ${at}",
+    }
+}
+
+/// Category of non-fatal W3C CSS Syntax Level 3 parse warning collected during tolerant recovery.
+@derive(Copy, Eq, Hash, Show)
+pub enum CssWarningKind {
+    /// Comment `/* ...` reached EOF without closing `*/`.
+    UnclosedComment,
+    /// Quoted string reached EOF without closing quote.
+    UnclosedString,
+    /// Unescaped newline inside a quoted string produced a `<bad-string-token>`.
+    BadString,
+    /// Malformed unquoted `url(...)` produced a `<bad-url-token>`.
+    BadUrl,
+    /// Unclosed `{`, `[`, or `(` block reached EOF.
+    UnclosedBlock,
+    /// Stray closing `}`, `]`, or `)` token at top level or mismatched block.
+    UnexpectedClosingToken,
+    /// Malformed declaration skipped during tolerant block recovery.
+    InvalidDeclaration,
+    /// Malformed rule prelude (reached EOF without `{`) discarded during recovery.
+    MalformedRule,
+    /// Malformed backslash escape at EOF or before newline.
+    InvalidEscape,
+    /// Nesting depth exceeded the configured `max_depth` limit.
+    MaxDepthExceeded,
+}
+
+/// Non-fatal parse warning collected while tokenizing or parsing a stylesheet.
+@derive(Eq, Show)
+pub struct CssWarning {
+    pub kind: CssWarningKind,
+    pub span: Span,
+    pub message: str,
+}
+
+/// Construct a `CssWarning`.
+pub fn CssWarning.new(kind: CssWarningKind, span: Span, move message: str) -> CssWarning {
+    CssWarning { kind, span, message }
+}

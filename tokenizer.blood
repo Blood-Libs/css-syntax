@@ -1,0 +1,852 @@
+/// W3C CSS Syntax Module Level 3 (§3.3 preprocessing & §4 tokenization) tokenizer,
+/// plus zero-allocation `@budget(max_heap_allocs: 0)` identifier and custom-property validators.
+namespace css_syntax
+
+priv const EOF_CP: u32 = 0xFFFF_FFFFu32
+priv const REPLACEMENT_CP: u32 = 0xFFFDu32
+priv const MAX_UNICODE_CP: u32 = 0x10FFFFu32
+
+@derive(Copy, Eq)
+priv struct DecodedCp {
+    cp: u32,
+    next_pos: u64,
+}
+
+// --- W3C CSS Syntax Level 3 §4.2 Character Classification ---
+
+@inline
+priv fn is_digit_cp(cp: u32) -> bool {
+    cp >= 0x30u32 && cp <= 0x39u32
+}
+
+@inline
+priv fn is_hex_digit_cp(cp: u32) -> bool {
+    (cp >= 0x30u32 && cp <= 0x39u32)
+        || (cp >= 0x41u32 && cp <= 0x46u32)
+        || (cp >= 0x61u32 && cp <= 0x66u32)
+}
+
+@inline
+priv fn hex_val_cp(cp: u32) -> u32 {
+    if cp >= 0x30u32 && cp <= 0x39u32 {
+        cp - 0x30u32
+    } else if cp >= 0x41u32 && cp <= 0x46u32 {
+        10u32 + (cp - 0x41u32)
+    } else {
+        10u32 + (cp - 0x61u32)
+    }
+}
+
+@inline
+priv fn is_letter_cp(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+}
+
+@inline
+priv fn is_ident_start_cp(cp: u32) -> bool {
+    cp != EOF_CP && (is_letter_cp(cp) || cp >= 0x80u32 || cp == 0x5Fu32)
+}
+
+@inline
+priv fn is_ident_cp(cp: u32) -> bool {
+    is_ident_start_cp(cp) || is_digit_cp(cp) || cp == 0x2Du32
+}
+
+@inline
+priv fn is_non_printable_cp(cp: u32) -> bool {
+    (cp <= 0x08u32) || cp == 0x0Bu32 || (cp >= 0x0Eu32 && cp <= 0x1Fu32) || cp == 0x7Fu32
+}
+
+@inline
+priv fn is_whitespace_cp(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32
+}
+
+@inline
+priv fn is_valid_escape_pair(c1: u32, c2: u32) -> bool {
+    c1 == 0x5Cu32 && c2 != 0x0Au32
+}
+
+@inline
+priv fn starts_ident_3(c1: u32, c2: u32, c3: u32) -> bool {
+    if c1 == 0x2Du32 {
+        is_ident_start_cp(c2) || c2 == 0x2Du32 || is_valid_escape_pair(c2, c3)
+    } else if is_ident_start_cp(c1) {
+        true
+    } else if c1 == 0x5Cu32 {
+        is_valid_escape_pair(c1, c2)
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn starts_number_3(c1: u32, c2: u32, c3: u32) -> bool {
+    if c1 == 0x2Bu32 || c1 == 0x2Du32 {
+        if is_digit_cp(c2) {
+            true
+        } else {
+            c2 == 0x2Eu32 && is_digit_cp(c3)
+        }
+    } else if c1 == 0x2Eu32 {
+        is_digit_cp(c2)
+    } else {
+        is_digit_cp(c1)
+    }
+}
+
+// --- Zero-Alloc On-the-Fly §3.3 Input Stream Preprocessing Decoder ---
+
+/// Decode one code point at byte offset `pos` from raw `bytes`, applying W3C CSS Syntax Level 3
+/// §3.3 preprocessing (`\r\n`/`\r`/`\f` -> `\n`, `\0`/invalid UTF-8 -> U+FFFD) without allocating.
+@inline
+priv fn decode_preprocessed(bytes: [u8], pos: u64) -> DecodedCp {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        return DecodedCp { cp: EOF_CP, next_pos: n }
+    }
+    let b0: u8 = bytes[pos]
+    if b0 == 0u8 {
+        return DecodedCp { cp: REPLACEMENT_CP, next_pos: pos + 1u64 }
+    }
+    if b0 == 0x0Du8 {
+        if pos + 1u64 < n && bytes[pos + 1u64] == 0x0Au8 {
+            return DecodedCp { cp: 0x0Au32, next_pos: pos + 2u64 }
+        }
+        return DecodedCp { cp: 0x0Au32, next_pos: pos + 1u64 }
+    }
+    if b0 == 0x0Cu8 {
+        return DecodedCp { cp: 0x0Au32, next_pos: pos + 1u64 }
+    }
+    if b0 < 0x80u8 {
+        return DecodedCp { cp: b0.to_u32(), next_pos: pos + 1u64 }
+    }
+    // Multi-byte UTF-8 sequence (strict RFC 3629; invalid bytes yield U+FFFD).
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 && pos + 1u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            return DecodedCp { cp, next_pos: pos + 2u64 }
+        }
+        return DecodedCp { cp: REPLACEMENT_CP, next_pos: pos + 1u64 }
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 && pos + 2u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                return DecodedCp { cp, next_pos: pos + 3u64 }
+            }
+        }
+        return DecodedCp { cp: REPLACEMENT_CP, next_pos: pos + 1u64 }
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 && pos + 3u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let b3: u8 = bytes[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            if cp >= 0x10000u32 && cp <= MAX_UNICODE_CP {
+                return DecodedCp { cp, next_pos: pos + 4u64 }
+            }
+        }
+        return DecodedCp { cp: REPLACEMENT_CP, next_pos: pos + 1u64 }
+    }
+    DecodedCp { cp: REPLACEMENT_CP, next_pos: pos + 1u64 }
+}
+
+/// Apply W3C CSS Syntax Module Level 3 §3.3 input stream preprocessing:
+/// replaces `\r\n`, `\r`, and `\f` with `\n`, and replaces `\0` and invalid UTF-8 with U+FFFD.
+pub fn preprocess_css_bytes(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let pos: u64 = 0u64
+    let n: u64 = bytes.len()
+    while pos < n {
+        let d: DecodedCp = decode_preprocessed(bytes, pos)
+        if d.cp == EOF_CP { break }
+        push_utf8_scalar(mut out, d.cp)
+        pos = d.next_pos
+    }
+    out.to_str() ?? ""
+}
+
+/// Apply W3C CSS Syntax Module Level 3 §3.3 input stream preprocessing to a `str`.
+pub fn preprocess_css(src: str) -> str {
+    preprocess_css_bytes(src)
+}
+
+// --- Zero-Allocation Validators (`@budget(max_heap_allocs: 0)`) ---
+
+/// Skip one valid CSS escape sequence (§4.3.7) starting right after `\` at `pos`.
+/// Returns the next byte offset (always > pos unless EOF). Zero heap allocations.
+priv fn skip_css_escape_after_backslash(bytes: [u8], pos: u64) -> u64 {
+    let d1: DecodedCp = decode_preprocessed(bytes, pos)
+    if d1.cp == EOF_CP {
+        return pos
+    }
+    if is_hex_digit_cp(d1.cp) {
+        let cur: u64 = d1.next_pos
+        let count: u64 = 1u64
+        while count < 6u64 {
+            let dn: DecodedCp = decode_preprocessed(bytes, cur)
+            if is_hex_digit_cp(dn.cp) {
+                cur = dn.next_pos
+                count += 1u64
+            } else {
+                break
+            }
+        }
+        let ws: DecodedCp = decode_preprocessed(bytes, cur)
+        if is_whitespace_cp(ws.cp) {
+            return ws.next_pos
+        }
+        return cur
+    }
+    d1.next_pos
+}
+
+/// Zero-allocation check whether `s` is a single valid W3C CSS Syntax Level 3 `<ident-token>`
+/// (supporting ASCII, Unicode non-ASCII code points, `--*` dashed idents, and CSS escapes).
+pub fn is_valid_css_ident(s: str) -> bool {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    let d1: DecodedCp = decode_preprocessed(bytes, 0u64)
+    if bytes[0u64] == 0u8 {
+        return false
+    }
+    let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
+    let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
+    if d1.cp == 0x5Cu32 && d2.cp == EOF_CP {
+        return false
+    }
+    if d1.cp == 0x2Du32 && d2.cp == 0x5Cu32 && d3.cp == EOF_CP {
+        return false
+    }
+    if !starts_ident_3(d1.cp, d2.cp, d3.cp) {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        if bytes[pos] == 0u8 {
+            return false
+        }
+        let cur: DecodedCp = decode_preprocessed(bytes, pos)
+        if cur.cp == EOF_CP {
+            return false
+        }
+        if is_ident_cp(cur.cp) {
+            pos = cur.next_pos
+        } else if cur.cp == 0x5Cu32 {
+            let nxt: DecodedCp = decode_preprocessed(bytes, cur.next_pos)
+            if nxt.cp == EOF_CP || !is_valid_escape_pair(cur.cp, nxt.cp) {
+                return false
+            }
+            pos = skip_css_escape_after_backslash(bytes, cur.next_pos)
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation check whether `s` is a valid W3C CSS Custom Properties Level 1 `<custom-property-name>`:
+/// starts with `--`, has at least one additional character (excluding the reserved `--` ident),
+/// and is a valid CSS identifier.
+pub fn is_valid_custom_property(s: str) -> bool {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n < 3u64 {
+        return false
+    }
+    if bytes[0u64] != '-' || bytes[1u64] != '-' {
+        return false
+    }
+    is_valid_css_ident(s)
+}
+
+// --- Number Conversion (§4.3.13) ---
+
+/// Parse a CSS numeric literal `raw` into `f64` without trapping (handling `.5`, `+.5`, `-.5`,
+/// `-0`, scientific notation `1.5e-3`, and huge overflow/underflow exponents).
+priv fn parse_css_number_f64(bytes: [u8], start: u64, end: u64) -> f64 {
+    let len: u64 = if end >= start { end - start } else { 0u64 }
+    if len == 0u64 {
+        return 0.0
+    }
+    // Check if literal starts with `.` or `+.` or `-.` so we can prepend `0` before `.`.
+    let b0: u8 = bytes[start]
+    let needs_zero_pad: bool = b0 == '.'
+        || ((b0 == '+' || b0 == '-') && len >= 2u64 && bytes[start + 1u64] == '.')
+    if !needs_zero_pad {
+        let slice: [u8] = bytes[start..end]
+        return try { std.num.parse_f64_bytes(slice)? } catch { std.Malformed { .. } => 0.0 }
+    }
+    if len + 1u64 <= 64u64 {
+        let scratch: [u8; 64] = [0u8; 64]
+        let out_len: u64 = 0u64
+        let src_idx: u64 = start
+        if b0 == '+' || b0 == '-' {
+            scratch[out_len] = b0
+            out_len += 1u64
+            src_idx += 1u64
+        }
+        scratch[out_len] = '0'
+        out_len += 1u64
+        while src_idx < end && out_len < 64u64 {
+            scratch[out_len] = bytes[src_idx]
+            out_len += 1u64
+            src_idx += 1u64
+        }
+        return try { std.num.parse_f64_bytes(scratch[0u64..out_len])? } catch { std.Malformed { .. } => 0.0 }
+    }
+    let buf_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + 1u64)
+    let src_i: u64 = start
+    if b0 == '+' || b0 == '-' {
+        buf_bytes.push_byte(b0)
+        src_i += 1u64
+    }
+    buf_bytes.push_byte('0')
+    buf_bytes.push_bytes(bytes[src_i..end])
+    try { std.num.parse_f64_bytes(buf_bytes.view_of())? } catch { std.Malformed { .. } => 0.0 }
+}
+
+// --- W3C CSS Syntax Level 3 §4 Tokenizer Engine ---
+
+priv fn consume_escaped_cp(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>, esc_start: u64) -> u32 {
+    let d1: DecodedCp = decode_preprocessed(bytes, pos)
+    if d1.cp == EOF_CP {
+        warnings.push(CssWarning.new(.InvalidEscape, Span.new(esc_start, pos), "unexpected EOF in CSS escape"))
+        return REPLACEMENT_CP
+    }
+    if is_hex_digit_cp(d1.cp) {
+        let val: u32 = hex_val_cp(d1.cp)
+        pos = d1.next_pos
+        let count: u64 = 1u64
+        while count < 6u64 {
+            let dn: DecodedCp = decode_preprocessed(bytes, pos)
+            if is_hex_digit_cp(dn.cp) {
+                val = (val << 4u32) | hex_val_cp(dn.cp)
+                pos = dn.next_pos
+                count += 1u64
+            } else {
+                break
+            }
+        }
+        // §4.3.7: Consume a single trailing whitespace character after hex digits.
+        let ws: DecodedCp = decode_preprocessed(bytes, pos)
+        if is_whitespace_cp(ws.cp) {
+            pos = ws.next_pos
+        }
+        if val == 0u32 || (val >= 0xD800u32 && val <= 0xDFFFu32) || val > MAX_UNICODE_CP {
+            return REPLACEMENT_CP
+        }
+        return val
+    }
+    pos = d1.next_pos
+    d1.cp
+}
+
+priv fn consume_ident_sequence(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    loop {
+        let cur: DecodedCp = decode_preprocessed(bytes, pos)
+        if cur.cp == EOF_CP {
+            break
+        }
+        if is_ident_cp(cur.cp) {
+            push_utf8_scalar(mut out, cur.cp)
+            pos = cur.next_pos
+        } else if cur.cp == 0x5Cu32 {
+            let nxt: DecodedCp = decode_preprocessed(bytes, cur.next_pos)
+            if is_valid_escape_pair(cur.cp, nxt.cp) {
+                let esc_start: u64 = pos
+                pos = cur.next_pos
+                let esc_cp: u32 = consume_escaped_cp(bytes, mut pos, mut warnings, esc_start)
+                push_utf8_scalar(mut out, esc_cp)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn consume_string_token(bytes: [u8], mut pos: u64, quote: u32, tok_start: u64, mut warnings: Vec<CssWarning>) -> CssToken {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    loop {
+        let cur: DecodedCp = decode_preprocessed(bytes, pos)
+        if cur.cp == EOF_CP {
+            warnings.push(CssWarning.new(.UnclosedString, Span.new(tok_start, pos), "unclosed CSS string at EOF"))
+            return .String(out.to_str() ?? "")
+        }
+        if cur.cp == quote {
+            pos = cur.next_pos
+            return .String(out.to_str() ?? "")
+        }
+        if cur.cp == 0x0Au32 {
+            // §4.3.5: Unescaped newline -> parse error, reconsume newline, return <bad-string-token>.
+            warnings.push(CssWarning.new(.BadString, Span.new(tok_start, pos), "unescaped newline inside CSS string"))
+            return .BadString
+        }
+        if cur.cp == 0x5Cu32 {
+            let esc_start: u64 = pos
+            let nxt: DecodedCp = decode_preprocessed(bytes, cur.next_pos)
+            if nxt.cp == EOF_CP {
+                // §4.3.5: `\` followed by EOF: do nothing (EOF handled next iteration).
+                pos = cur.next_pos
+            } else if nxt.cp == 0x0Au32 {
+                // §4.3.5: Escaped newline line continuation — consume both, append nothing.
+                pos = nxt.next_pos
+            } else {
+                pos = cur.next_pos
+                let esc_cp: u32 = consume_escaped_cp(bytes, mut pos, mut warnings, esc_start)
+                push_utf8_scalar(mut out, esc_cp)
+            }
+        } else {
+            push_utf8_scalar(mut out, cur.cp)
+            pos = cur.next_pos
+        }
+    }
+}
+
+/// §4.3.14 Consume the remnants of a bad url.
+priv fn consume_bad_url_remnants(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>) {
+    loop {
+        let cur: DecodedCp = decode_preprocessed(bytes, pos)
+        if cur.cp == EOF_CP {
+            break
+        }
+        if cur.cp == 0x29u32 {
+            pos = cur.next_pos
+            break
+        }
+        if cur.cp == 0x5Cu32 {
+            let nxt: DecodedCp = decode_preprocessed(bytes, cur.next_pos)
+            if is_valid_escape_pair(cur.cp, nxt.cp) {
+                let esc_start: u64 = pos
+                pos = cur.next_pos
+                let _ = consume_escaped_cp(bytes, mut pos, mut warnings, esc_start)
+                continue
+            }
+        }
+        pos = cur.next_pos
+    }
+}
+
+/// §4.3.6 Consume a `<url-token>` (assumes `url(` has already been consumed).
+priv fn consume_url_token(bytes: [u8], mut pos: u64, tok_start: u64, mut warnings: Vec<CssWarning>) -> CssToken {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    // Consume leading whitespace.
+    loop {
+        let d: DecodedCp = decode_preprocessed(bytes, pos)
+        if is_whitespace_cp(d.cp) {
+            pos = d.next_pos
+        } else {
+            break
+        }
+    }
+    loop {
+        let cur: DecodedCp = decode_preprocessed(bytes, pos)
+        if cur.cp == 0x29u32 {
+            pos = cur.next_pos
+            return .Url(out.to_str() ?? "")
+        }
+        if cur.cp == EOF_CP {
+            warnings.push(CssWarning.new(.UnclosedString, Span.new(tok_start, pos), "unclosed url(...) at EOF"))
+            return .Url(out.to_str() ?? "")
+        }
+        if is_whitespace_cp(cur.cp) {
+            pos = cur.next_pos
+            loop {
+                let ws: DecodedCp = decode_preprocessed(bytes, pos)
+                if is_whitespace_cp(ws.cp) {
+                    pos = ws.next_pos
+                } else {
+                    break
+                }
+            }
+            let after_ws: DecodedCp = decode_preprocessed(bytes, pos)
+            if after_ws.cp == 0x29u32 {
+                pos = after_ws.next_pos
+                return .Url(out.to_str() ?? "")
+            }
+            if after_ws.cp == EOF_CP {
+                warnings.push(CssWarning.new(.UnclosedString, Span.new(tok_start, pos), "unclosed url(...) at EOF"))
+                return .Url(out.to_str() ?? "")
+            }
+            warnings.push(CssWarning.new(.BadUrl, Span.new(tok_start, pos), "unexpected whitespace inside unquoted url(...)"))
+            consume_bad_url_remnants(bytes, mut pos, mut warnings)
+            return .BadUrl
+        }
+        if cur.cp == 0x22u32 || cur.cp == 0x27u32 || cur.cp == 0x28u32 || is_non_printable_cp(cur.cp) {
+            warnings.push(CssWarning.new(.BadUrl, Span.new(tok_start, pos), "invalid character inside unquoted url(...)"))
+            pos = cur.next_pos
+            consume_bad_url_remnants(bytes, mut pos, mut warnings)
+            return .BadUrl
+        }
+        if cur.cp == 0x5Cu32 {
+            let esc_start: u64 = pos
+            let nxt: DecodedCp = decode_preprocessed(bytes, cur.next_pos)
+            if is_valid_escape_pair(cur.cp, nxt.cp) {
+                pos = cur.next_pos
+                let esc_cp: u32 = consume_escaped_cp(bytes, mut pos, mut warnings, esc_start)
+                push_utf8_scalar(mut out, esc_cp)
+            } else {
+                warnings.push(CssWarning.new(.BadUrl, Span.new(tok_start, pos), "invalid escape inside unquoted url(...)"))
+                pos = cur.next_pos
+                consume_bad_url_remnants(bytes, mut pos, mut warnings)
+                return .BadUrl
+            }
+        } else {
+            push_utf8_scalar(mut out, cur.cp)
+            pos = cur.next_pos
+        }
+    }
+}
+
+/// §4.3.3 & §4.3.12 Consume a numeric token (`Number`, `Percentage`, or `Dimension`).
+priv fn consume_numeric_token(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>) -> CssToken {
+    let num_start: u64 = pos
+    let is_int: bool = true
+    let d0: DecodedCp = decode_preprocessed(bytes, pos)
+    if d0.cp == 0x2Bu32 || d0.cp == 0x2Du32 {
+        pos = d0.next_pos
+    }
+    loop {
+        let d: DecodedCp = decode_preprocessed(bytes, pos)
+        if is_digit_cp(d.cp) {
+            pos = d.next_pos
+        } else {
+            break
+        }
+    }
+    let dot_d: DecodedCp = decode_preprocessed(bytes, pos)
+    if dot_d.cp == 0x2Eu32 {
+        let after_dot: DecodedCp = decode_preprocessed(bytes, dot_d.next_pos)
+        if is_digit_cp(after_dot.cp) {
+            is_int = false
+            pos = after_dot.next_pos
+            loop {
+                let fd: DecodedCp = decode_preprocessed(bytes, pos)
+                if is_digit_cp(fd.cp) {
+                    pos = fd.next_pos
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let exp_d: DecodedCp = decode_preprocessed(bytes, pos)
+    if exp_d.cp == 0x65u32 || exp_d.cp == 0x45u32 {
+        let e1: DecodedCp = decode_preprocessed(bytes, exp_d.next_pos)
+        let has_exp: bool = false
+        let exp_digit_pos: u64 = exp_d.next_pos
+        if is_digit_cp(e1.cp) {
+            has_exp = true
+            exp_digit_pos = e1.next_pos
+        } else if e1.cp == 0x2Bu32 || e1.cp == 0x2Du32 {
+            let e2: DecodedCp = decode_preprocessed(bytes, e1.next_pos)
+            if is_digit_cp(e2.cp) {
+                has_exp = true
+                exp_digit_pos = e2.next_pos
+            }
+        }
+        if has_exp {
+            is_int = false
+            pos = exp_digit_pos
+            loop {
+                let ed: DecodedCp = decode_preprocessed(bytes, pos)
+                if is_digit_cp(ed.cp) {
+                    pos = ed.next_pos
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let num_end: u64 = pos
+    let raw_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(num_end - num_start)
+    raw_bytes.push_bytes(bytes[num_start..num_end])
+    let raw: str = raw_bytes.to_str() ?? "0"
+    let value: f64 = parse_css_number_f64(bytes, num_start, num_end)
+
+    let u1: DecodedCp = decode_preprocessed(bytes, pos)
+    let u2: DecodedCp = decode_preprocessed(bytes, u1.next_pos)
+    let u3: DecodedCp = decode_preprocessed(bytes, u2.next_pos)
+    if starts_ident_3(u1.cp, u2.cp, u3.cp) {
+        let unit: str = consume_ident_sequence(bytes, mut pos, mut warnings)
+        return .Dimension { value, is_int, unit, raw }
+    }
+    if u1.cp == 0x25u32 {
+        pos = u1.next_pos
+        return .Percentage { value, raw }
+    }
+    .Number { value, is_int, raw }
+}
+
+/// §4.3.4 Consume an ident-like token (`Ident`, `Function`, `Url`, or `BadUrl`).
+priv fn consume_ident_like_token(bytes: [u8], mut pos: u64, tok_start: u64, mut warnings: Vec<CssWarning>) -> CssToken {
+    let name: str = consume_ident_sequence(bytes, mut pos, mut warnings)
+    let next_d: DecodedCp = decode_preprocessed(bytes, pos)
+    if std.text.eq_ignore_ascii_case(name, "url") && next_d.cp == 0x28u32 {
+        pos = next_d.next_pos
+        // §4.3.4: While the next two input code points are whitespace, consume one whitespace.
+        loop {
+            let w1: DecodedCp = decode_preprocessed(bytes, pos)
+            if !is_whitespace_cp(w1.cp) {
+                break
+            }
+            let w2: DecodedCp = decode_preprocessed(bytes, w1.next_pos)
+            if is_whitespace_cp(w2.cp) {
+                pos = w1.next_pos
+            } else {
+                break
+            }
+        }
+        let p1: DecodedCp = decode_preprocessed(bytes, pos)
+        let p2: DecodedCp = decode_preprocessed(bytes, p1.next_pos)
+        if p1.cp == 0x22u32 || p1.cp == 0x27u32
+            || (is_whitespace_cp(p1.cp) && (p2.cp == 0x22u32 || p2.cp == 0x27u32)) {
+            return .Function(name)
+        }
+        return consume_url_token(bytes, mut pos, tok_start, mut warnings)
+    }
+    if next_d.cp == 0x28u32 {
+        pos = next_d.next_pos
+        return .Function(name)
+    }
+    .Ident(name)
+}
+
+/// §4.3.2 Consume zero or more consecutive `/* ... */` comments, recording warnings for unclosed
+/// comments and capturing `/*! ... */` license comments.
+priv fn consume_comments(
+    bytes: [u8],
+    mut pos: u64,
+    tok_count: u64,
+    mut warnings: Vec<CssWarning>,
+    mut license_comments: Vec<LicenseComment>,
+) {
+    loop {
+        let d1: DecodedCp = decode_preprocessed(bytes, pos)
+        if d1.cp != 0x2Fu32 {
+            break
+        }
+        let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
+        if d2.cp != 0x2Au32 {
+            break
+        }
+        let c_start: u64 = pos
+        pos = d2.next_pos
+        let first_inner: DecodedCp = decode_preprocessed(bytes, pos)
+        let is_license: bool = first_inner.cp == 0x21u32
+        let closed: bool = false
+        loop {
+            let cur: DecodedCp = decode_preprocessed(bytes, pos)
+            if cur.cp == EOF_CP {
+                warnings.push(CssWarning.new(.UnclosedComment, Span.new(c_start, pos), "unclosed CSS comment at EOF"))
+                break
+            }
+            if cur.cp == 0x2Au32 {
+                let nxt: DecodedCp = decode_preprocessed(bytes, cur.next_pos)
+                if nxt.cp == 0x2Fu32 {
+                    pos = nxt.next_pos
+                    closed = true
+                    break
+                }
+            }
+            pos = cur.next_pos
+        }
+        if is_license {
+            let text_raw: str = preprocess_css_bytes(bytes[c_start..pos])
+            let text: str = if closed { text_raw } else { "${text_raw}*/" }
+            license_comments.push(LicenseComment {
+                token_index: tok_count,
+                span: Span.new(c_start, pos),
+                text,
+            })
+        }
+    }
+}
+
+/// Tokenize raw CSS bytes per W3C CSS Syntax Module Level 3 (§3.3 & §4), collecting tokens,
+/// non-fatal warnings, and preserved `/*! ... */` license comments. Never traps on any byte input.
+pub fn tokenize_bytes_full(bytes: [u8]) -> TokenizeResult {
+    let tokens: Vec<SpannedToken> = Vec.with_capacity<SpannedToken>(bytes.len() / 4u64 + 8u64)
+    let warnings: Vec<CssWarning> = []
+    let license_comments: Vec<LicenseComment> = []
+    let pos: u64 = 0u64
+    let n: u64 = bytes.len()
+
+    while pos < n {
+        consume_comments(bytes, mut pos, tokens.len(), mut warnings, mut license_comments)
+        let tok_start: u64 = pos
+        let d1: DecodedCp = decode_preprocessed(bytes, pos)
+        if d1.cp == EOF_CP {
+            break
+        }
+        let cp: u32 = d1.cp
+        if is_whitespace_cp(cp) {
+            pos = d1.next_pos
+            loop {
+                let dw: DecodedCp = decode_preprocessed(bytes, pos)
+                if is_whitespace_cp(dw.cp) {
+                    pos = dw.next_pos
+                } else {
+                    break
+                }
+            }
+            tokens.push(SpannedToken.new(.Whitespace, Span.new(tok_start, pos)))
+        } else if cp == 0x22u32 || cp == 0x27u32 {
+            pos = d1.next_pos
+            let tok: CssToken = consume_string_token(bytes, mut pos, cp, tok_start, mut warnings)
+            tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
+        } else if cp == 0x23u32 {
+            pos = d1.next_pos
+            let n1: DecodedCp = decode_preprocessed(bytes, pos)
+            let n2: DecodedCp = decode_preprocessed(bytes, n1.next_pos)
+            let n3: DecodedCp = decode_preprocessed(bytes, n2.next_pos)
+            if is_ident_cp(n1.cp) || is_valid_escape_pair(n1.cp, n2.cp) {
+                let is_id: bool = starts_ident_3(n1.cp, n2.cp, n3.cp)
+                let value: str = consume_ident_sequence(bytes, mut pos, mut warnings)
+                tokens.push(SpannedToken.new(.Hash { value, is_id }, Span.new(tok_start, pos)))
+            } else {
+                tokens.push(SpannedToken.new(.Delim(0x23u32), Span.new(tok_start, pos)))
+            }
+        } else if cp == 0x28u32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.LeftParen, Span.new(tok_start, pos)))
+        } else if cp == 0x29u32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.RightParen, Span.new(tok_start, pos)))
+        } else if cp == 0x2Cu32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.Comma, Span.new(tok_start, pos)))
+        } else if cp == 0x3Au32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.Colon, Span.new(tok_start, pos)))
+        } else if cp == 0x3Bu32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.Semicolon, Span.new(tok_start, pos)))
+        } else if cp == 0x5Bu32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.LeftSquare, Span.new(tok_start, pos)))
+        } else if cp == 0x5Du32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.RightSquare, Span.new(tok_start, pos)))
+        } else if cp == 0x7Bu32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.LeftCurly, Span.new(tok_start, pos)))
+        } else if cp == 0x7Du32 {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.RightCurly, Span.new(tok_start, pos)))
+        } else if cp == 0x2Bu32 {
+            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
+            let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
+            if starts_number_3(cp, d2.cp, d3.cp) {
+                let tok: CssToken = consume_numeric_token(bytes, mut pos, mut warnings)
+                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
+            } else {
+                pos = d1.next_pos
+                tokens.push(SpannedToken.new(.Delim(0x2Bu32), Span.new(tok_start, pos)))
+            }
+        } else if cp == 0x2Du32 {
+            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
+            let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
+            if starts_number_3(cp, d2.cp, d3.cp) {
+                let tok: CssToken = consume_numeric_token(bytes, mut pos, mut warnings)
+                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
+            } else if d2.cp == 0x2Du32 && d3.cp == 0x3Eu32 {
+                pos = d3.next_pos
+                tokens.push(SpannedToken.new(.Cdc, Span.new(tok_start, pos)))
+            } else if starts_ident_3(cp, d2.cp, d3.cp) {
+                let tok: CssToken = consume_ident_like_token(bytes, mut pos, tok_start, mut warnings)
+                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
+            } else {
+                pos = d1.next_pos
+                tokens.push(SpannedToken.new(.Delim(0x2Du32), Span.new(tok_start, pos)))
+            }
+        } else if cp == 0x2Eu32 {
+            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
+            let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
+            if starts_number_3(cp, d2.cp, d3.cp) {
+                let tok: CssToken = consume_numeric_token(bytes, mut pos, mut warnings)
+                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
+            } else {
+                pos = d1.next_pos
+                tokens.push(SpannedToken.new(.Delim(0x2Eu32), Span.new(tok_start, pos)))
+            }
+        } else if cp == 0x3Cu32 {
+            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
+            let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
+            let d4: DecodedCp = decode_preprocessed(bytes, d3.next_pos)
+            if d2.cp == 0x21u32 && d3.cp == 0x2Du32 && d4.cp == 0x2Du32 {
+                pos = d4.next_pos
+                tokens.push(SpannedToken.new(.Cdo, Span.new(tok_start, pos)))
+            } else {
+                pos = d1.next_pos
+                tokens.push(SpannedToken.new(.Delim(0x3Cu32), Span.new(tok_start, pos)))
+            }
+        } else if cp == 0x40u32 {
+            pos = d1.next_pos
+            let n1: DecodedCp = decode_preprocessed(bytes, pos)
+            let n2: DecodedCp = decode_preprocessed(bytes, n1.next_pos)
+            let n3: DecodedCp = decode_preprocessed(bytes, n2.next_pos)
+            if starts_ident_3(n1.cp, n2.cp, n3.cp) {
+                let name: str = consume_ident_sequence(bytes, mut pos, mut warnings)
+                tokens.push(SpannedToken.new(.AtKeyword(name), Span.new(tok_start, pos)))
+            } else {
+                tokens.push(SpannedToken.new(.Delim(0x40u32), Span.new(tok_start, pos)))
+            }
+        } else if cp == 0x5Cu32 {
+            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
+            if is_valid_escape_pair(cp, d2.cp) {
+                let tok: CssToken = consume_ident_like_token(bytes, mut pos, tok_start, mut warnings)
+                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
+            } else {
+                warnings.push(CssWarning.new(.InvalidEscape, Span.new(tok_start, d1.next_pos), "invalid backslash escape before newline"))
+                pos = d1.next_pos
+                tokens.push(SpannedToken.new(.Delim(0x5Cu32), Span.new(tok_start, pos)))
+            }
+        } else if is_digit_cp(cp) {
+            let tok: CssToken = consume_numeric_token(bytes, mut pos, mut warnings)
+            tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
+        } else if is_ident_start_cp(cp) {
+            let tok: CssToken = consume_ident_like_token(bytes, mut pos, tok_start, mut warnings)
+            tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
+        } else {
+            pos = d1.next_pos
+            tokens.push(SpannedToken.new(.Delim(cp), Span.new(tok_start, pos)))
+        }
+    }
+
+    TokenizeResult { tokens, warnings, license_comments }
+}
+
+/// Tokenize a CSS string and return tokens, warnings, and license comments.
+pub fn tokenize_with_warnings(src: str) -> TokenizeResult {
+    tokenize_bytes_full(src)
+}
+
+/// Tokenize a CSS string into spanned W3C CSS Syntax Level 3 tokens.
+pub fn tokenize(src: str) -> Vec<SpannedToken> {
+    let TokenizeResult { tokens, .. } = tokenize_bytes_full(src)
+    tokens
+}
+
+/// Tokenize raw CSS bytes into spanned W3C CSS Syntax Level 3 tokens.
+pub fn tokenize_bytes(bytes: [u8]) -> Vec<SpannedToken> {
+    let TokenizeResult { tokens, .. } = tokenize_bytes_full(bytes)
+    tokens
+}

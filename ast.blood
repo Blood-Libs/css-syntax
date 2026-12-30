@@ -1,0 +1,200 @@
+/// W3C CSS Syntax Module Level 3 (§5) & CSS Nesting Level 1 AST types:
+/// `Stylesheet`, `Rule`, `Declaration`, `ComponentValue`, `SimpleBlock`, `FunctionBlock`.
+namespace css_syntax
+
+/// Delimiter kind of a CSS `{ ... }`, `[ ... ]`, or `( ... )` simple block.
+@derive(Copy, Eq, Hash, Show)
+pub enum BlockKind {
+    /// Curly braces `{ ... }`.
+    Curly,
+    /// Square brackets `[ ... ]`.
+    Square,
+    /// Parentheses `( ... )`.
+    Paren,
+}
+
+/// Return the opening delimiter byte for `kind`.
+pub fn BlockKind.open_byte(kind: BlockKind) -> u8 {
+    match kind {
+        .Curly => '{',
+        .Square => '[',
+        .Paren => '(',
+    }
+}
+
+/// Return the closing delimiter byte for `kind`.
+pub fn BlockKind.close_byte(kind: BlockKind) -> u8 {
+    match kind {
+        .Curly => '}',
+        .Square => ']',
+        .Paren => ')',
+    }
+}
+
+/// Return the canonical JSON/diagnostic name of `kind`.
+pub fn BlockKind.kind_name(kind: BlockKind) -> str {
+    match kind {
+        .Curly => "curly",
+        .Square => "square",
+        .Paren => "paren",
+    }
+}
+
+/// A matched `{ ... }`, `[ ... ]`, or `( ... )` block containing preserved component values.
+@derive(Eq, Show)
+pub struct SimpleBlock {
+    pub kind: BlockKind,
+    pub value: Vec<ComponentValue>,
+    pub span: Span,
+}
+
+/// A parsed CSS function call `name( ... )` containing preserved component values.
+@derive(Eq, Show)
+pub struct FunctionBlock {
+    pub name: str,
+    pub value: Vec<ComponentValue>,
+    pub span: Span,
+}
+
+/// A W3C CSS Syntax Level 3 §5 component value (preserved token, function block, or simple block).
+@derive(Eq, Show)
+pub enum ComponentValue {
+    Token(SpannedToken),
+    Function(FunctionBlock),
+    SimpleBlock(SimpleBlock),
+}
+
+/// Return the byte `Span` covered by a `ComponentValue`.
+pub fn ComponentValue.span(cv: ComponentValue) -> Span {
+    match cv {
+        .Token(st) => st.span,
+        .Function(fb) => fb.span,
+        .SimpleBlock(sb) => sb.span,
+    }
+}
+
+/// True iff `cv` is a `<whitespace-token>`.
+pub fn ComponentValue.is_whitespace(cv: ComponentValue) -> bool {
+    match cv {
+        .Token(st) => st.token is .Whitespace,
+        _ => false,
+    }
+}
+
+/// A CSS declaration `name: value [!important]`.
+@derive(Eq, Show)
+pub struct Declaration {
+    pub name: str,
+    pub value: Vec<ComponentValue>,
+    pub important: bool,
+    pub span: Span,
+}
+
+/// True iff this declaration defines a CSS custom property (`--*`).
+pub fn Declaration.is_custom_property(d: Declaration) -> bool {
+    is_valid_custom_property(d.name)
+}
+
+/// A W3C CSS Syntax Level 3 rule (qualified style/keyframe rule or `@`-rule),
+/// supporting CSS Nesting Level 1 (`&` and nested at-rules).
+@derive(Eq, Show)
+pub enum Rule {
+    QualifiedRule {
+        pub prelude: Vec<ComponentValue>,
+        pub block: SimpleBlock,
+        pub declarations: Vec<Declaration>,
+        pub nested_rules: Vec<Rule>,
+        pub span: Span,
+    },
+    AtRule {
+        pub name: str,
+        pub prelude: Vec<ComponentValue>,
+        pub block: Option<SimpleBlock>,
+        pub nested_rules: Vec<Rule>,
+        pub declarations: Vec<Declaration>,
+        pub span: Span,
+    },
+}
+
+/// Return the byte `Span` of a `Rule`.
+pub fn Rule.span(r: Rule) -> Span {
+    match r {
+        .QualifiedRule { span, .. } => span,
+        .AtRule { span, .. } => span,
+    }
+}
+
+/// True iff `r` is an `AtRule`.
+pub fn Rule.is_at_rule(r: Rule) -> bool {
+    r is .AtRule { .. }
+}
+
+/// True iff `r` is a `QualifiedRule`.
+pub fn Rule.is_qualified_rule(r: Rule) -> bool {
+    r is .QualifiedRule { .. }
+}
+
+/// Count all declarations directly in `r` and recursively inside its `nested_rules`.
+pub fn Rule.declaration_count(r: Rule) -> u64 {
+    match r {
+        .QualifiedRule { declarations, nested_rules, .. } => {
+            let total: u64 = declarations.len()
+            for i in 0u64..nested_rules.len() {
+                if nested_rules.get_view(i) is .Some(nr) {
+                    total += nr.declaration_count()
+                }
+            }
+            total
+        },
+        .AtRule { declarations, nested_rules, .. } => {
+            let total: u64 = declarations.len()
+            for i in 0u64..nested_rules.len() {
+                if nested_rules.get_view(i) is .Some(nr) {
+                    total += nr.declaration_count()
+                }
+            }
+            total
+        },
+    }
+}
+
+/// A parsed W3C CSS Syntax Level 3 stylesheet.
+@derive(Eq, Show)
+pub struct Stylesheet {
+    pub rules: Vec<Rule>,
+}
+
+/// Number of top-level rules in `sheet`.
+pub fn Stylesheet.rule_count(sheet: Stylesheet) -> u64 {
+    sheet.rules.len()
+}
+
+/// Total number of declarations across all rules and nested rules in `sheet`.
+pub fn Stylesheet.declaration_count(sheet: Stylesheet) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..sheet.rules.len() {
+        if sheet.rules.get_view(i) is .Some(r) {
+            total += r.declaration_count()
+        }
+    }
+    total
+}
+
+/// Result of parsing a stylesheet with tolerant recovery warnings preserved.
+@derive(Eq, Show)
+pub struct ParseResult {
+    pub stylesheet: Stylesheet,
+    pub warnings: Vec<CssWarning>,
+}
+
+/// Configuration options for the W3C CSS Syntax Level 3 parser.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Maximum nesting depth for blocks, functions, and nested rules (default: `64`).
+    pub max_depth: u64 = 64u64,
+}
+
+/// Default parser options (`max_depth = 64`).
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions { max_depth: 64u64 }
+}

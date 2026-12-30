@@ -1,0 +1,262 @@
+/// Comprehensive W3C CSS Syntax Module Level 3 (§3.3 preprocessing & §4 tokenization) tests.
+namespace css_syntax
+
+test "preprocess §3.3 normalizes CRLF, CR, FF to LF and NUL/invalid UTF-8 to U+FFFD" {
+    assert preprocess_css("a\r\nb\rc\u{0C}d") == "a\nb\nc\nd"
+    let raw: [u8; 8] = ['x', 0x00u8, 'y', 0x0Du8, 0x0Au8, 0x0Cu8, 0xFFu8, 'z']
+    assert preprocess_css_bytes(raw) == "x\u{FFFD}y\n\n\u{FFFD}z"
+}
+
+test "tokenizer produces all 24 official W3C CSS Syntax L3 token types with exact spans" {
+    let src: str = "foo fn( @media #id #123 \"hi\" url(a.png) * 42 50% 1.5px   <!-- --> : ; , [ ] ( ) { }"
+    let toks: Vec<SpannedToken> = tokenize(src)
+    let non_ws: Vec<CssToken> = []
+    let ws_count: u64 = 0u64
+    for i in 0u64..toks.len() {
+        let sp: Span = toks[i].span
+        assert sp.start < sp.end
+        assert sp.end <= src.len()
+        if toks[i].token is .Whitespace {
+            ws_count += 1u64
+        } else {
+            non_ws.push(toks[i].token.clone())
+        }
+    }
+    assert ws_count > 0u64
+    assert non_ws[0u64] == .Ident("foo")
+    assert toks[0u64].span == Span.new(0u64, 3u64)
+    assert non_ws[1u64] == .Function("fn")
+    assert non_ws[2u64] == .AtKeyword("media")
+    assert non_ws[3u64] == .Hash { value: "id", is_id: true }
+    assert non_ws[4u64] == .Hash { value: "123", is_id: false }
+    assert non_ws[5u64] == .String("hi")
+    assert non_ws[6u64] == .Url("a.png")
+    assert non_ws[7u64] == .Delim(0x2Au32)
+    assert non_ws[8u64] == .Number { value: 42.0, is_int: true, raw: "42" }
+    assert non_ws[9u64] == .Percentage { value: 50.0, raw: "50" }
+    assert non_ws[10u64] == .Dimension { value: 1.5, is_int: false, unit: "px", raw: "1.5" }
+    assert non_ws[11u64] == .Cdo
+    assert non_ws[12u64] == .Cdc
+    assert non_ws[13u64] == .Colon
+    assert non_ws[14u64] == .Semicolon
+    assert non_ws[15u64] == .Comma
+    assert non_ws[16u64] == .LeftSquare
+    assert non_ws[17u64] == .RightSquare
+    assert non_ws[18u64] == .LeftParen
+    assert non_ws[19u64] == .RightParen
+    assert non_ws[20u64] == .LeftCurly
+    assert non_ws[21u64] == .RightCurly
+
+    // Remaining 2 variants: BadString and BadUrl (22 + Whitespace + BadString + BadUrl = 24).
+    let bad_s: TokenizeResult = tokenize_with_warnings("\"broken\nnext")
+    assert bad_s.tokens[0u64].token == .BadString
+    assert bad_s.tokens[1u64].token == .Whitespace
+    assert bad_s.tokens[2u64].token == .Ident("next")
+    assert bad_s.warnings.len() >= 1u64
+
+    let bad_u: TokenizeResult = tokenize_with_warnings("url(a b.png)")
+    assert bad_u.tokens[0u64].token == .BadUrl
+    assert bad_u.warnings.len() >= 1u64
+}
+
+test "tokenizer CSS escapes §4.3.7: hex, 6-digit cap, trailing ws, surrogates, NUL, >0x10FFFF, literal" {
+    // `\26 ` -> `&` (consumes trailing space); `\000031 a` -> `1a`; `\000031a` -> `1a` (6-digit cap)
+    let t1: Vec<SpannedToken> = tokenize("\\26 ")
+    assert t1.len() == 1u64
+    assert t1[0u64].token == .Ident("&")
+
+    let t2: Vec<SpannedToken> = tokenize("\\000031 a")
+    assert t2.len() == 1u64
+    assert t2[0u64].token == .Ident("1a")
+
+    let t3: Vec<SpannedToken> = tokenize("\\000031a")
+    assert t3.len() == 1u64
+    assert t3[0u64].token == .Ident("1a")
+
+    // CRLF after hex escape counts as a single consumed whitespace character.
+    let t4: Vec<SpannedToken> = tokenize("\\41\r\nB")
+    assert t4.len() == 1u64
+    assert t4[0u64].token == .Ident("AB")
+
+    // NUL (\0), UTF-16 surrogate (\d800), and out-of-range (\110000) all map to U+FFFD.
+    let t5: Vec<SpannedToken> = tokenize("\\0 \\d800 \\110000 ")
+    assert t5.len() == 1u64
+    assert t5[0u64].token == .Ident("\u{FFFD}\u{FFFD}\u{FFFD}")
+
+    // Literal character escape (e.g. Tailwind-style escaped class `.w-1\/2` / `md\:flex`).
+    let t6: Vec<SpannedToken> = tokenize(".md\\:w-1\\/2")
+    assert t6.len() == 2u64
+    assert t6[0u64].token == .Delim(0x2Eu32)
+    assert t6[1u64].token == .Ident("md:w-1/2")
+}
+
+test "tokenizer strings: single/double quotes, line continuation, unclosed EOF" {
+    let t1: Vec<SpannedToken> = tokenize("'hello\\\nworld' \"a\\\r\nb\" \"esc\\\"q\"")
+    assert t1[0u64].token == .String("helloworld")
+    assert t1[2u64].token == .String("ab")
+    assert t1[4u64].token == .String("esc\"q")
+
+    let r_eof: TokenizeResult = tokenize_with_warnings("\"unterminated")
+    assert r_eof.tokens.len() == 1u64
+    assert r_eof.tokens[0u64].token == .String("unterminated")
+    assert r_eof.warnings.len() == 1u64
+    assert r_eof.warnings[0u64].kind == .UnclosedString
+}
+
+test "tokenizer url(...) unquoted, quoted, escaped, case-insensitive, and bad-url recovery" {
+    let t1: Vec<SpannedToken> = tokenize("url(  https://example.com/a.png  )")
+    assert t1.len() == 1u64
+    assert t1[0u64].token == .Url("https://example.com/a.png")
+
+    let t2: Vec<SpannedToken> = tokenize("URL(foo\\ bar\\).png)")
+    assert t2.len() == 1u64
+    assert t2[0u64].token == .Url("foo bar).png")
+
+    // Quoted url(...) produces Function("url") + String + RightParen per §4.3.4!
+    let t3: Vec<SpannedToken> = tokenize("url(\"a b.png\")")
+    assert t3.len() == 3u64
+    assert t3[0u64].token == .Function("url")
+    assert t3[1u64].token == .String("a b.png")
+    assert t3[2u64].token == .RightParen
+
+    let t4: Vec<SpannedToken> = tokenize("url(   'x.png' )")
+    assert t4[0u64].token == .Function("url")
+    let found_str: bool = for i in 0u64..t4.len() {
+        if t4[i].token == .String("x.png") { break true }
+    } else {
+        false
+    }
+    assert found_str
+
+    // Bad URL recovers at `)` and continues tokenizing following tokens cleanly.
+    let t5: Vec<SpannedToken> = tokenize("url(bad\"quote) color")
+    assert t5[0u64].token == .BadUrl
+    assert t5[1u64].token == .Whitespace
+    assert t5[2u64].token == .Ident("color")
+}
+
+test "tokenizer numbers: scientific notation, leading dot, signs, -0, percentages, dimensions" {
+    let toks: Vec<SpannedToken> = tokenize("1.5e-3 +.5px -0 2E+3 -3.25rem 100% 0")
+    let vals: Vec<CssToken> = []
+    for i in 0u64..toks.len() {
+        if !(toks[i].token is .Whitespace) {
+            vals.push(toks[i].token.clone())
+        }
+    }
+    assert vals.len() == 7u64
+    match vals[0u64] {
+        .Number { value, is_int, raw } => {
+            assert !is_int
+            assert raw == "1.5e-3"
+            assert value > 0.00149 && value < 0.00151
+        },
+        _ => assert false,
+    }
+    match vals[1u64] {
+        .Dimension { value, is_int, unit, raw } => {
+            assert !is_int
+            assert unit == "px"
+            assert raw == "+.5"
+            assert value == 0.5
+        },
+        _ => assert false,
+    }
+    match vals[2u64] {
+        .Number { value, is_int, raw } => {
+            assert is_int
+            assert raw == "-0"
+            assert value == 0.0
+        },
+        _ => assert false,
+    }
+    match vals[3u64] {
+        .Number { value, is_int, raw } => {
+            assert !is_int
+            assert raw == "2E+3"
+            assert value == 2000.0
+        },
+        _ => assert false,
+    }
+    match vals[4u64] {
+        .Dimension { value, is_int, unit, raw } => {
+            assert !is_int
+            assert unit == "rem"
+            assert raw == "-3.25"
+            assert value == -3.25
+        },
+        _ => assert false,
+    }
+    assert vals[5u64] == .Percentage { value: 100.0, raw: "100" }
+    assert vals[6u64] == .Number { value: 0.0, is_int: true, raw: "0" }
+}
+
+test "tokenizer comments do not emit whitespace and capture /*! license */ comments" {
+    let r: TokenizeResult = tokenize_with_warnings("/*! MIT */ a/*gap*/b /* unclosed")
+    assert r.license_comments.len() == 1u64
+    assert r.license_comments[0u64].text == "/*! MIT */"
+    assert r.license_comments[0u64].token_index == 0u64
+    // Tokens: Whitespace, Ident("a"), Ident("b"), Whitespace
+    assert r.tokens.len() == 4u64
+    assert r.tokens[1u64].token == .Ident("a")
+    assert r.tokens[2u64].token == .Ident("b")
+    assert r.warnings.len() == 1u64
+    assert r.warnings[0u64].kind == .UnclosedComment
+}
+
+test "is_valid_css_ident and is_valid_custom_property matrices" {
+    assert is_valid_css_ident("color")
+    assert is_valid_css_ident("-webkit-transform")
+    assert is_valid_css_ident("--primary-color")
+    assert is_valid_css_ident("--")
+    assert is_valid_css_ident("_private")
+    assert is_valid_css_ident("\\31 a")
+    assert is_valid_css_ident("-\\31 a")
+    assert is_valid_css_ident("coração")
+
+    assert !is_valid_css_ident("")
+    assert !is_valid_css_ident("123")
+    assert !is_valid_css_ident("-")
+    assert !is_valid_css_ident("-123")
+    assert !is_valid_css_ident("a b")
+    assert !is_valid_css_ident("foo:bar")
+    assert !is_valid_css_ident("foo\\")
+    assert !is_valid_css_ident("foo\\\nbar")
+
+    assert is_valid_custom_property("--a")
+    assert is_valid_custom_property("--theme-bg-1")
+    assert is_valid_custom_property("--1")
+    assert is_valid_custom_property("--\\31 a")
+
+    assert !is_valid_custom_property("")
+    assert !is_valid_custom_property("--")
+    assert !is_valid_custom_property("-foo")
+    assert !is_valid_custom_property("foo")
+    assert !is_valid_custom_property("--a b")
+    assert !is_valid_custom_property("--bad\\")
+}
+
+test "tokenizer preserves exact byte spans across CRLF and multi-byte UTF-8" {
+    let src: str = "/* \u{00E9} */\r\n.botão { color: red; }"
+    let toks: Vec<SpannedToken> = tokenize(src)
+    // First token is Whitespace (`\r\n` = 2 bytes after `/* é */` which is 8 bytes).
+    assert toks[0u64].token == .Whitespace
+    assert toks[0u64].span == Span.new(8u64, 10u64)
+    // Next is `.` at byte 10..11, then `botão` (`b`=1,`o`=1,`t`=1,`ã`=2,`o`=1 -> 6 bytes: 11..17).
+    assert toks[1u64].token == .Delim(0x2Eu32)
+    assert toks[1u64].span == Span.new(10u64, 11u64)
+    assert toks[2u64].token == .Ident("botão")
+    assert toks[2u64].span == Span.new(11u64, 17u64)
+    assert toks[2u64].span.len() == 6u64
+    assert !toks[2u64].span.is_empty()
+    assert Span.merge(toks[1u64].span, toks[2u64].span) == Span.new(10u64, 17u64)
+}
+
+test "CssToken.to_css and kind_name serialize escaped identifiers, strings, and urls cleanly" {
+    assert CssToken.Ident("1abc").to_css() == "\\31 abc"
+    assert CssToken.Ident("-").to_css() == "\\-"
+    assert CssToken.String("a\"b\\c").to_css() == "\"a\\\"b\\\\c\""
+    assert CssToken.Url("https://a.test/x.png").to_css() == "url(https://a.test/x.png)"
+    assert CssToken.Url("a b.png").to_css() == "url(\"a b.png\")"
+    assert CssToken.AtKeyword("media").kind_name() == "at-keyword"
+    assert CssToken.Dimension { value: 1.0, is_int: true, unit: "px", raw: "1" }.kind_name() == "dimension"
+}

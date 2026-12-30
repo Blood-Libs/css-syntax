@@ -1,0 +1,1297 @@
+/// W3C Selectors Level 4 parser, `An+B` microsyntax engine, CSS Nesting `&`,
+/// and §16 `(a, b, c)` specificity calculator.
+namespace css_syntax
+
+// --- W3C Selectors Level 4 §16 Specificity ---
+
+/// Selector specificity tuple `(a, b, c)` per W3C Selectors Level 4 §16:
+/// - `a`: ID selectors (`#id`)
+/// - `b`: class selectors (`.cls`), attribute selectors (`[attr]`), pseudo-classes (`:hover`)
+/// - `c`: type selectors (`div`), pseudo-elements (`::before`)
+/// Lexicographically ordered (`a`, then `b`, then `c`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Specificity {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+/// Zero specificity `(0, 0, 0)` (used by `*`, `:where(...)`, and combinators).
+pub fn Specificity.zero() -> Specificity {
+    Specificity { a: 0u32, b: 0u32, c: 0u32 }
+}
+
+/// Construct a `Specificity` tuple `(a, b, c)`.
+pub fn Specificity.new(a: u32, b: u32, c: u32) -> Specificity {
+    Specificity { a, b, c }
+}
+
+@inline
+priv fn sat_add_u32(x: u32, y: u32) -> u32 {
+    let sum: u64 = x.to_u64() + y.to_u64()
+    if sum > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { sum.to_u32() }
+}
+
+/// Component-wise saturating sum of two specificities.
+pub fn Specificity.add(lhs: Specificity, rhs: Specificity) -> Specificity {
+    Specificity {
+        a: sat_add_u32(lhs.a, rhs.a),
+        b: sat_add_u32(lhs.b, rhs.b),
+        c: sat_add_u32(lhs.c, rhs.c),
+    }
+}
+
+/// Return the greater of two specificities under W3C §16 lexicographic ordering.
+pub fn Specificity.max_of(lhs: Specificity, rhs: Specificity) -> Specificity {
+    if lhs >= rhs { lhs } else { rhs }
+}
+
+/// Format as `"(a, b, c)"`.
+pub fn Specificity.format(s: Specificity) -> str {
+    "(${s.a}, ${s.b}, ${s.c})"
+}
+
+// --- W3C CSS Syntax Level 3 §6 `An+B` Microsyntax (Zero-Alloc) ---
+
+/// Parsed `An+B` linear step expression (e.g. `odd` = `2n+1`, `even` = `2n+0`, `-n+3` = `-1n+3`).
+@derive(Copy, Eq, Hash, Show)
+pub struct AnPlusB {
+    pub a: i32,
+    pub b: i32,
+}
+
+/// Construct an `AnPlusB` pair `(a, b)`.
+pub fn AnPlusB.new(a: i32, b: i32) -> AnPlusB {
+    AnPlusB { a, b }
+}
+
+/// True if 1-based element index `index` matches `An + B` for some integer `n >= 0`.
+pub fn AnPlusB.matches(p: AnPlusB, index: i32) -> bool {
+    if index < 1i32 {
+        return false
+    }
+    if p.a == 0i32 {
+        return index == p.b
+    }
+    let diff: i64 = index.to_i64() - p.b.to_i64()
+    let step: i64 = p.a.to_i64()
+    if diff % step != 0i64 {
+        return false
+    }
+    (diff / step) >= 0i64
+}
+
+/// Format `AnPlusB` canonically (e.g. `"2n+1"`, `"-n+3"`, `"5"`, `"2n"`).
+pub fn AnPlusB.format(p: AnPlusB) -> str {
+    if p.a == 0i32 {
+        return "${p.b}"
+    }
+    let a_part: str = if p.a == 1i32 {
+        "n"
+    } else if p.a == -1i32 {
+        "-n"
+    } else {
+        "${p.a}n"
+    }
+    if p.b == 0i32 {
+        a_part
+    } else if p.b > 0i32 {
+        "${a_part}+${p.b}"
+    } else {
+        "${a_part}${p.b}"
+    }
+}
+
+@inline
+priv fn is_anb_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+@inline
+priv fn is_anb_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Checked signed `i32` assembly from non-negative `acc` and `neg` flag without allocating.
+priv fn signed_i32_checked(acc: u64, neg: bool, at: u64) -> i32 fails { CssError } {
+    if neg {
+        if acc > 2147483648u64 {
+            fail .InvalidAnPlusB { at }
+        }
+        if acc == 2147483648u64 {
+            return -2147483648i32
+        }
+        return 0i32 - acc.to_i32()
+    }
+    if acc > 2147483647u64 {
+        fail .InvalidAnPlusB { at }
+    }
+    acc.to_i32()
+}
+
+/// Parse an unsigned decimal digit run in `bytes[pos..end]` into `u64` (capped cleanly on overflow).
+priv fn scan_anb_uint(bytes: [u8], mut pos: u64, end: u64, at: u64) -> u64 fails { CssError } {
+    if pos >= end || !is_anb_digit(bytes[pos]) {
+        fail .InvalidAnPlusB { at }
+    }
+    let acc: u64 = 0u64
+    while pos < end && is_anb_digit(bytes[pos]) {
+        let d: u64 = (bytes[pos] - '0').to_u64()
+        if acc > 2147483648u64 {
+            fail .InvalidAnPlusB { at }
+        }
+        acc = acc * 10u64 + d
+        pos += 1u64
+    }
+    acc
+}
+
+/// Parse the optional `+ B` or `- B` suffix after `n`/`N` in `bytes[pos..end]`. Zero allocations.
+priv fn parse_anb_after_n(bytes: [u8], mut pos: u64, end: u64) -> i32 fails { CssError } {
+    while pos < end && is_anb_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos >= end {
+        return 0i32
+    }
+    let sign_pos: u64 = pos
+    let b_neg: bool = if bytes[pos] == '+' {
+        pos += 1u64
+        false
+    } else if bytes[pos] == '-' {
+        pos += 1u64
+        true
+    } else {
+        fail .InvalidAnPlusB { at: pos }
+    }
+    while pos < end && is_anb_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos >= end || !is_anb_digit(bytes[pos]) {
+        fail .InvalidAnPlusB { at: pos }
+    }
+    let acc: u64 = scan_anb_uint(bytes, mut pos, end, sign_pos)?
+    let b_val: i32 = signed_i32_checked(acc, b_neg, sign_pos)?
+    while pos < end && is_anb_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos != end {
+        fail .InvalidAnPlusB { at: pos }
+    }
+    b_val
+}
+
+/// Zero-allocation W3C CSS Syntax Level 3 §6 `<an+b>` parser (`odd`, `even`, `2n+1`, `-n+3`,
+/// `3n - 1`, `5`, `+n`, `-2N`, etc.). Proven under `@budget(max_heap_allocs: 0)`.
+pub fn parse_an_plus_b(s: str) -> AnPlusB fails { CssError } {
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end && is_anb_ws(bytes[start]) {
+        start += 1u64
+    }
+    while end > start && is_anb_ws(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    if start >= end {
+        fail .InvalidAnPlusB { at: 0u64 }
+    }
+    let len: u64 = end - start
+    // Check `odd` (3 bytes) and `even` (4 bytes) ASCII case-insensitively with zero allocations.
+    if len == 3u64 {
+        let c0: u8 = std.text.ascii_lower(bytes[start])
+        let c1: u8 = std.text.ascii_lower(bytes[start + 1u64])
+        let c2: u8 = std.text.ascii_lower(bytes[start + 2u64])
+        if c0 == 'o' && c1 == 'd' && c2 == 'd' {
+            return AnPlusB { a: 2i32, b: 1i32 }
+        }
+    }
+    if len == 4u64 {
+        let c0: u8 = std.text.ascii_lower(bytes[start])
+        let c1: u8 = std.text.ascii_lower(bytes[start + 1u64])
+        let c2: u8 = std.text.ascii_lower(bytes[start + 2u64])
+        let c3: u8 = std.text.ascii_lower(bytes[start + 3u64])
+        if c0 == 'e' && c1 == 'v' && c2 == 'e' && c3 == 'n' {
+            return AnPlusB { a: 2i32, b: 0i32 }
+        }
+    }
+
+    let pos: u64 = start
+    let neg: bool = false
+    if bytes[pos] == '+' {
+        pos += 1u64
+    } else if bytes[pos] == '-' {
+        neg = true
+        pos += 1u64
+    }
+    if pos >= end {
+        fail .InvalidAnPlusB { at: pos }
+    }
+    let b0: u8 = bytes[pos]
+    if b0 == 'n' || b0 == 'N' {
+        pos += 1u64
+        let a_val: i32 = if neg { -1i32 } else { 1i32 }
+        let b_val: i32 = parse_anb_after_n(bytes, mut pos, end)?
+        return AnPlusB { a: a_val, b: b_val }
+    }
+    if is_anb_digit(b0) {
+        let acc: u64 = scan_anb_uint(bytes, mut pos, end, start)?
+        if pos < end && (bytes[pos] == 'n' || bytes[pos] == 'N') {
+            pos += 1u64
+            let a_val: i32 = signed_i32_checked(acc, neg, start)?
+            let b_val: i32 = parse_anb_after_n(bytes, mut pos, end)?
+            return AnPlusB { a: a_val, b: b_val }
+        }
+        if pos != end {
+            fail .InvalidAnPlusB { at: pos }
+        }
+        let b_val: i32 = signed_i32_checked(acc, neg, start)?
+        return AnPlusB { a: 0i32, b: b_val }
+    }
+    fail .InvalidAnPlusB { at: pos }
+}
+
+// --- W3C Selectors Level 4 AST ---
+
+/// Attribute selector matching operator (`[attr]`, `=`, `~=`, `|=`, `^=`, `$=`, `*=`).
+@derive(Copy, Eq, Hash, Show)
+pub enum AttrOp {
+    /// `[attr]` — attribute presence check.
+    Exists,
+    /// `[attr=value]` — exact match.
+    Eq,
+    /// `[attr~=value]` — whitespace-separated word match.
+    Includes,
+    /// `[attr|=value]` — exact or hyphen-prefixed match.
+    DashMatch,
+    /// `[attr^=value]` — prefix match.
+    Prefix,
+    /// `[attr$=value]` — suffix match.
+    Suffix,
+    /// `[attr*=value]` — substring match.
+    Substring,
+}
+
+/// Canonical operator symbol string (`""` for `Exists`).
+pub fn AttrOp.symbol(op: AttrOp) -> str {
+    match op {
+        .Exists => "",
+        .Eq => "=",
+        .Includes => "~=",
+        .DashMatch => "|=",
+        .Prefix => "^=",
+        .Suffix => "$=",
+        .Substring => "*=",
+    }
+}
+
+/// Combinator linking two `CompoundSelector`s inside a `ComplexSelector`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Combinator {
+    /// Descendant combinator (`A B`).
+    Descendant,
+    /// Child combinator (`A > B`).
+    Child,
+    /// Next-sibling combinator (`A + B`).
+    NextSibling,
+    /// Subsequent-sibling combinator (`A ~ B`).
+    SubsequentSibling,
+}
+
+/// Canonical combinator symbol.
+pub fn Combinator.symbol(c: Combinator) -> str {
+    match c {
+        .Descendant => " ",
+        .Child => " > ",
+        .NextSibling => " + ",
+        .SubsequentSibling => " ~ ",
+    }
+}
+
+/// Parsed argument of a functional pseudo-class (`:is(...)`, `:where(...)`, `:not(...)`,
+/// `:has(...)`, `:nth-child(An+B [of S])`, or raw component values for `:lang(...)`, `:dir(...)`).
+@derive(Eq, Show)
+pub enum PseudoArg {
+    /// Selector list argument (for `:is`, `:where`, `:not`, `:has`, `:matches`, `:host`, `:host-context`).
+    SelectorList(SelectorList),
+    /// `An+B [of S]` argument (for `:nth-child`, `:nth-last-child`, `:nth-of-type`, `:nth-last-of-type`).
+    Nth { pub pattern: AnPlusB, pub of_selector: Option<SelectorList> },
+    /// Raw preserved component values (for `:lang(...)`, `:dir(...)`, custom functional pseudo-classes).
+    Raw(Vec<ComponentValue>),
+}
+
+/// A single W3C Selectors Level 4 simple selector (plus CSS Nesting Level 1 `&`).
+@derive(Eq, Show)
+pub enum SimpleSelector {
+    /// Universal selector (`*`).
+    Universal,
+    /// Type selector (`div`, `h1`, `svg|rect`).
+    Type(str),
+    /// ID selector (`#foo`).
+    Id(str),
+    /// Class selector (`.bar`).
+    Class(str),
+    /// Attribute selector (`[href^="https" i]`).
+    Attribute {
+        pub name: str,
+        pub op: AttrOp,
+        pub value: Option<str>,
+        pub case_insensitive: bool,
+    },
+    /// Pseudo-class (`:hover`, `:is(...)`, `:where(...)`, `:not(...)`, `:has(...)`, `:nth-child(2n+1 of .featured)`).
+    PseudoClass {
+        pub name: str,
+        pub args: Option<PseudoArg>,
+    },
+    /// Pseudo-element (`::before`, `::after`, `::part(button)`).
+    PseudoElement {
+        pub name: str,
+        pub args: Option<Vec<ComponentValue>>,
+    },
+    /// CSS Nesting Level 1 nesting selector (`&`).
+    Nesting,
+}
+
+/// Sequence of simple selectors matching a single element (e.g. `div.card#main:hover`).
+@derive(Eq, Show)
+pub struct CompoundSelector {
+    pub parts: Vec<SimpleSelector>,
+}
+
+/// A combinator paired with the following `CompoundSelector`.
+@derive(Eq, Show)
+pub struct ComplexSelectorPart {
+    pub combinator: Combinator,
+    pub compound: CompoundSelector,
+}
+
+/// A sequence of `CompoundSelector`s joined by `Combinator`s (optionally starting with a relative
+/// combinator inside `:has(> img)`).
+@derive(Eq, Show)
+pub struct ComplexSelector {
+    pub leading_combinator: Option<Combinator>,
+    pub head: CompoundSelector,
+    pub tail: Vec<ComplexSelectorPart>,
+}
+
+/// Comma-separated list of complex selectors.
+@derive(Eq, Show)
+pub struct SelectorList {
+    pub selectors: Vec<ComplexSelector>,
+}
+
+// --- Specificity Calculation (W3C Selectors Level 4 §16) ---
+
+priv fn is_legacy_pseudo_element_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "before")
+        || std.text.eq_ignore_ascii_case(name, "after")
+        || std.text.eq_ignore_ascii_case(name, "first-line")
+        || std.text.eq_ignore_ascii_case(name, "first-letter")
+}
+
+/// Compute W3C Selectors Level 4 §16 specificity for a single `SimpleSelector`, resolving `&`
+/// against `parent_spec` (use `Specificity.zero()` for standalone selectors).
+pub fn SimpleSelector.specificity_with_parent(s: SimpleSelector, parent_spec: Specificity) -> Specificity {
+    match s {
+        .Universal => Specificity.zero(),
+        .Type(_) => Specificity.new(0u32, 0u32, 1u32),
+        .Id(_) => Specificity.new(1u32, 0u32, 0u32),
+        .Class(_) => Specificity.new(0u32, 1u32, 0u32),
+        .Attribute { .. } => Specificity.new(0u32, 1u32, 0u32),
+        .Nesting => parent_spec,
+        .PseudoElement { name, args } => {
+            let base: Specificity = Specificity.new(0u32, 0u32, 1u32)
+            if std.text.eq_ignore_ascii_case(name, "slotted") {
+                if args is .Some(raw_args) {
+                    let parsed: Result<SelectorList, CssError> = try parse_selector_list_from_values(raw_args.view_of())
+                    if parsed is .Ok(sl) {
+                        return base.add(sl.max_specificity())
+                    }
+                }
+            }
+            base
+        },
+        .PseudoClass { name, args } => {
+            if std.text.eq_ignore_ascii_case(name, "where") {
+                return Specificity.zero()
+            }
+            if std.text.eq_ignore_ascii_case(name, "is")
+                || std.text.eq_ignore_ascii_case(name, "not")
+                || std.text.eq_ignore_ascii_case(name, "has")
+                || std.text.eq_ignore_ascii_case(name, "matches")
+                || std.text.eq_ignore_ascii_case(name, "-webkit-any")
+                || std.text.eq_ignore_ascii_case(name, "-moz-any") {
+                return match args {
+                    .Some(.SelectorList(sl)) => sl.max_specificity_with_parent(parent_spec),
+                    _ => Specificity.zero(),
+                }
+            }
+            if std.text.eq_ignore_ascii_case(name, "nth-child")
+                || std.text.eq_ignore_ascii_case(name, "nth-last-child") {
+                let base: Specificity = Specificity.new(0u32, 1u32, 0u32)
+                return match args {
+                    .Some(.Nth { of_selector: .Some(sl), .. }) => base.add(sl.max_specificity_with_parent(parent_spec)),
+                    _ => base,
+                }
+            }
+            if std.text.eq_ignore_ascii_case(name, "host")
+                || std.text.eq_ignore_ascii_case(name, "host-context") {
+                let base: Specificity = Specificity.new(0u32, 1u32, 0u32)
+                return match args {
+                    .Some(.SelectorList(sl)) => base.add(sl.max_specificity_with_parent(parent_spec)),
+                    _ => base,
+                }
+            }
+            if is_legacy_pseudo_element_name(name) {
+                return Specificity.new(0u32, 0u32, 1u32)
+            }
+            Specificity.new(0u32, 1u32, 0u32)
+        },
+    }
+}
+
+/// Compute W3C Selectors Level 4 §16 specificity for a single `SimpleSelector`.
+pub fn SimpleSelector.specificity(s: SimpleSelector) -> Specificity {
+    s.specificity_with_parent(Specificity.zero())
+}
+
+/// Compute specificity of a `CompoundSelector` with parent nesting specificity `parent_spec`.
+pub fn CompoundSelector.specificity_with_parent(c: CompoundSelector, parent_spec: Specificity) -> Specificity {
+    let acc: Specificity = Specificity.zero()
+    for i in 0u64..c.parts.len() {
+        if c.parts.get_view(i) is .Some(part) {
+            acc = acc.add(part.specificity_with_parent(parent_spec))
+        }
+    }
+    acc
+}
+
+/// Compute W3C Selectors Level 4 §16 specificity of a `CompoundSelector`.
+pub fn CompoundSelector.specificity(c: CompoundSelector) -> Specificity {
+    c.specificity_with_parent(Specificity.zero())
+}
+
+/// Compute specificity of a `ComplexSelector` with parent nesting specificity `parent_spec`.
+pub fn ComplexSelector.specificity_with_parent(s: ComplexSelector, parent_spec: Specificity) -> Specificity {
+    let acc: Specificity = s.head.specificity_with_parent(parent_spec)
+    for i in 0u64..s.tail.len() {
+        if s.tail.get_view(i) is .Some(seg) {
+            acc = acc.add(seg.compound.specificity_with_parent(parent_spec))
+        }
+    }
+    acc
+}
+
+/// Compute W3C Selectors Level 4 §16 specificity of a `ComplexSelector`.
+pub fn ComplexSelector.specificity(s: ComplexSelector) -> Specificity {
+    s.specificity_with_parent(Specificity.zero())
+}
+
+/// Return the maximum specificity across all selectors in `list` with parent specificity `parent_spec`.
+pub fn SelectorList.max_specificity_with_parent(list: SelectorList, parent_spec: Specificity) -> Specificity {
+    let best: Specificity = Specificity.zero()
+    for i in 0u64..list.selectors.len() {
+        if list.selectors.get_view(i) is .Some(sel) {
+            best = best.max_of(sel.specificity_with_parent(parent_spec))
+        }
+    }
+    best
+}
+
+/// Return the maximum W3C Selectors Level 4 §16 specificity across all selectors in `list`.
+pub fn SelectorList.max_specificity(list: SelectorList) -> Specificity {
+    list.max_specificity_with_parent(Specificity.zero())
+}
+
+/// Return the individual specificity for each `ComplexSelector` in `list`.
+pub fn SelectorList.specificities(list: SelectorList) -> Vec<Specificity> {
+    let out: Vec<Specificity> = Vec.with_capacity<Specificity>(list.selectors.len())
+    for i in 0u64..list.selectors.len() {
+        if list.selectors.get_view(i) is .Some(sel) {
+            out.push(sel.specificity())
+        }
+    }
+    out
+}
+
+// --- Selector Parser Implementation ---
+
+priv fn cv_is_delim(cv: ComponentValue, target: u32) -> bool {
+    match cv {
+        .Token(st) => st.token == .Delim(target),
+        _ => false,
+    }
+}
+
+priv fn cv_is_colon(cv: ComponentValue) -> bool {
+    match cv {
+        .Token(st) => st.token is .Colon,
+        _ => false,
+    }
+}
+
+priv fn cv_is_comma(cv: ComponentValue) -> bool {
+    match cv {
+        .Token(st) => st.token is .Comma,
+        _ => false,
+    }
+}
+
+priv fn parse_attribute_selector(sb: SimpleBlock) -> SimpleSelector fails { CssError } {
+    let vals: [ComponentValue] = sb.value.view_of()
+    let n: u64 = vals.len()
+    let pos: u64 = 0u64
+    let err_at: u64 = sb.span.start
+
+    while pos < n && vals[pos].is_whitespace() {
+        pos += 1u64
+    }
+    if pos >= n {
+        fail .InvalidAttributeSelector { at: err_at }
+    }
+
+    // Optional namespace prefix (`ns|attr`, `*|attr`, `|attr`).
+    let attr_name: str = ""
+    if cv_is_delim(vals[pos], 0x7Cu32) {
+        // `|attr`
+        pos += 1u64
+        if pos >= n {
+            fail .InvalidAttributeSelector { at: err_at }
+        }
+        attr_name = match vals[pos] {
+            .Token(st) => match st.token {
+                .Ident(s) => s.clone(),
+                _ => fail .InvalidAttributeSelector { at: st.span.start },
+            },
+            _ => fail .InvalidAttributeSelector { at: vals[pos].span().start },
+        }
+        pos += 1u64
+    } else if cv_is_delim(vals[pos], 0x2Au32) {
+        // `*|attr`
+        if pos + 2u64 >= n || !cv_is_delim(vals[pos + 1u64], 0x7Cu32) {
+            fail .InvalidAttributeSelector { at: vals[pos].span().start }
+        }
+        pos += 2u64
+        attr_name = match vals[pos] {
+            .Token(st) => match st.token {
+                .Ident(s) => "*|${s}",
+                _ => fail .InvalidAttributeSelector { at: st.span.start },
+            },
+            _ => fail .InvalidAttributeSelector { at: vals[pos].span().start },
+        }
+        pos += 1u64
+    } else {
+        let first_ident: str = match vals[pos] {
+            .Token(st) => match st.token {
+                .Ident(s) => s.clone(),
+                _ => fail .InvalidAttributeSelector { at: st.span.start },
+            },
+            _ => fail .InvalidAttributeSelector { at: vals[pos].span().start },
+        }
+        pos += 1u64
+        // Check for namespace `ns|attr` (only if `|` is NOT followed by `=`, which would be `|=`).
+        if pos + 1u64 < n && cv_is_delim(vals[pos], 0x7Cu32) && !cv_is_delim(vals[pos + 1u64], 0x3Du32) {
+            pos += 1u64
+            let local_name: str = match vals[pos] {
+                .Token(st) => match st.token {
+                    .Ident(s) => s.clone(),
+                    _ => fail .InvalidAttributeSelector { at: st.span.start },
+                },
+                _ => fail .InvalidAttributeSelector { at: vals[pos].span().start },
+            }
+            pos += 1u64
+            attr_name = "${first_ident}|${local_name}"
+        } else {
+            attr_name = move first_ident
+        }
+    }
+
+    while pos < n && vals[pos].is_whitespace() {
+        pos += 1u64
+    }
+    if pos >= n {
+        return .Attribute { name: attr_name, op: .Exists, value: .None, case_insensitive: false }
+    }
+
+    // Parse matcher operator: `=`, `~=`, `|=`, `^=`, `$=`, `*=`.
+    let op: AttrOp = if cv_is_delim(vals[pos], 0x3Du32) {
+        pos += 1u64
+        .Eq
+    } else if pos + 1u64 < n && cv_is_delim(vals[pos + 1u64], 0x3Du32) {
+        let res_op: AttrOp = if cv_is_delim(vals[pos], 0x7Eu32) {
+            .Includes
+        } else if cv_is_delim(vals[pos], 0x7Cu32) {
+            .DashMatch
+        } else if cv_is_delim(vals[pos], 0x5Eu32) {
+            .Prefix
+        } else if cv_is_delim(vals[pos], 0x24u32) {
+            .Suffix
+        } else if cv_is_delim(vals[pos], 0x2Au32) {
+            .Substring
+        } else {
+            fail .InvalidAttributeSelector { at: vals[pos].span().start }
+        }
+        pos += 2u64
+        res_op
+    } else {
+        fail .InvalidAttributeSelector { at: vals[pos].span().start }
+    }
+
+    while pos < n && vals[pos].is_whitespace() {
+        pos += 1u64
+    }
+    if pos >= n {
+        fail .InvalidAttributeSelector { at: sb.span.end }
+    }
+    let val_str: str = match vals[pos] {
+        .Token(st) => match st.token {
+            .Ident(s) => s.clone(),
+            .String(s) => s.clone(),
+            _ => fail .InvalidAttributeSelector { at: st.span.start },
+        },
+        _ => fail .InvalidAttributeSelector { at: vals[pos].span().start },
+    }
+    pos += 1u64
+
+    while pos < n && vals[pos].is_whitespace() {
+        pos += 1u64
+    }
+    let case_insensitive: bool = false
+    if pos < n {
+        match vals[pos] {
+            .Token(st) => match st.token {
+                .Ident(flag) => {
+                    if std.text.eq_ignore_ascii_case(flag, "i") {
+                        case_insensitive = true
+                        pos += 1u64
+                    } else if std.text.eq_ignore_ascii_case(flag, "s") {
+                        case_insensitive = false
+                        pos += 1u64
+                    } else {
+                        fail .InvalidAttributeSelector { at: st.span.start }
+                    }
+                },
+                _ => fail .InvalidAttributeSelector { at: st.span.start },
+            },
+            _ => fail .InvalidAttributeSelector { at: vals[pos].span().start },
+        }
+    }
+
+    while pos < n && vals[pos].is_whitespace() {
+        pos += 1u64
+    }
+    if pos != n {
+        fail .InvalidAttributeSelector { at: vals[pos].span().start }
+    }
+    .Attribute { name: attr_name, op, value: .Some(val_str), case_insensitive }
+}
+
+/// Serialize a slice of `ComponentValue`s into a minimal text string for `An+B` parsing,
+/// inserting spaces where adjacent tokens would otherwise fuse.
+priv fn serialize_anb_tokens(vals: [ComponentValue]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    let prev_is_num_or_dim: bool = false
+    for i in 0u64..vals.len() {
+        match vals[i] {
+            .Token(st) => {
+                let cur_is_ident: bool = st.token is .Ident(_)
+                if prev_is_num_or_dim && cur_is_ident {
+                    out.push_byte(' ')
+                }
+                write_css_token(mut out, st.token)
+                prev_is_num_or_dim = st.token is .Number { .. } || st.token is .Dimension { .. }
+            },
+            _ => {
+                // Blocks/functions are illegal inside `An+B`; emit sentinel char so parser rejects.
+                out.push_byte('!')
+                prev_is_num_or_dim = false
+            },
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse the argument of `:nth-child(...)`, `:nth-last-child(...)`, `:nth-of-type(...)`, or `:nth-last-of-type(...)`.
+priv fn parse_nth_pseudo_arg(
+    vals: [ComponentValue],
+    allow_of: bool,
+    err_at: u64,
+    depth: u64,
+    max_depth: u64,
+) -> PseudoArg fails { CssError } {
+    let n: u64 = vals.len()
+    let of_idx: Option<u64> = .None
+    if allow_of {
+        for i in 0u64..n {
+            let is_of: bool = match vals[i] {
+                .Token(st) => match st.token {
+                    .Ident(w) => std.text.eq_ignore_ascii_case(w, "of"),
+                    _ => false,
+                },
+                _ => false,
+            }
+            if is_of {
+                of_idx = .Some(i)
+                break
+            }
+        }
+    }
+    match of_idx {
+        .Some(oi) => {
+            let anb_text: str = serialize_anb_tokens(vals[0u64..oi])
+            let pattern: AnPlusB = parse_an_plus_b(anb_text)?
+            let sel_slice: [ComponentValue] = vals[(oi + 1u64)..n]
+            let of_sl: SelectorList = parse_selector_list_internal(sel_slice, false, false, depth + 1u64, max_depth)?
+            .Nth { pattern, of_selector: .Some(of_sl) }
+        },
+        .None => {
+            let anb_text: str = serialize_anb_tokens(vals)
+            if anb_text.is_empty() {
+                fail .InvalidPseudoSelector { at: err_at }
+            }
+            let pattern: AnPlusB = parse_an_plus_b(anb_text)?
+            .Nth { pattern, of_selector: .None }
+        },
+    }
+}
+
+/// Parse a pseudo-class (`:...`) or pseudo-element (`::...`) starting at `values[pos]` (`:`).
+priv fn parse_pseudo_selector(
+    values: [ComponentValue],
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+) -> SimpleSelector fails { CssError } {
+    let start_at: u64 = values[pos].span().start
+    pos += 1u64
+    if pos >= values.len() {
+        fail .InvalidPseudoSelector { at: start_at }
+    }
+    let is_double_colon: bool = cv_is_colon(values[pos])
+    if is_double_colon {
+        pos += 1u64
+        if pos >= values.len() {
+            fail .InvalidPseudoSelector { at: start_at }
+        }
+        match values[pos] {
+            .Token(st) => match st.token {
+                .Ident(name) => {
+                    let owned_name: str = name.clone()
+                    pos += 1u64
+                    return .PseudoElement { name: owned_name, args: .None }
+                },
+                _ => fail .InvalidPseudoSelector { at: st.span.start },
+            },
+            .Function(fb) => {
+                let owned_name: str = fb.name.clone()
+                let args: Vec<ComponentValue> = trim_component_values(fb.value.view_of())
+                pos += 1u64
+                return .PseudoElement { name: owned_name, args: .Some(args) }
+            },
+            _ => fail .InvalidPseudoSelector { at: values[pos].span().start },
+        }
+    }
+
+    // Single-colon pseudo-class.
+    match values[pos] {
+        .Token(st) => match st.token {
+            .Ident(name) => {
+                let owned_name: str = name.clone()
+                pos += 1u64
+                .PseudoClass { name: owned_name, args: .None }
+            },
+            _ => fail .InvalidPseudoSelector { at: st.span.start },
+        },
+        .Function(fb) => {
+            if depth >= max_depth {
+                fail .MaxDepthExceeded { limit: max_depth, at: fb.span.start }
+            }
+            let owned_name: str = fb.name.clone()
+            let fb_span_start: u64 = fb.span.start
+            let arg: PseudoArg = if std.text.eq_ignore_ascii_case(owned_name, "is")
+                || std.text.eq_ignore_ascii_case(owned_name, "where") {
+                // W3C Selectors Level 4 §5.2: forgiving selector list!
+                let sl: SelectorList = parse_selector_list_internal(fb.value.view_of(), true, false, depth + 1u64, max_depth)?
+                .SelectorList(sl)
+            } else if std.text.eq_ignore_ascii_case(owned_name, "has") {
+                // W3C Selectors Level 4 §4.4: relative selector list!
+                let sl: SelectorList = parse_selector_list_internal(fb.value.view_of(), false, true, depth + 1u64, max_depth)?
+                .SelectorList(sl)
+            } else if std.text.eq_ignore_ascii_case(owned_name, "not")
+                || std.text.eq_ignore_ascii_case(owned_name, "matches")
+                || std.text.eq_ignore_ascii_case(owned_name, "-webkit-any")
+                || std.text.eq_ignore_ascii_case(owned_name, "-moz-any")
+                || std.text.eq_ignore_ascii_case(owned_name, "host")
+                || std.text.eq_ignore_ascii_case(owned_name, "host-context") {
+                let sl: SelectorList = parse_selector_list_internal(fb.value.view_of(), false, false, depth + 1u64, max_depth)?
+                .SelectorList(sl)
+            } else if std.text.eq_ignore_ascii_case(owned_name, "nth-child")
+                || std.text.eq_ignore_ascii_case(owned_name, "nth-last-child") {
+                parse_nth_pseudo_arg(fb.value.view_of(), true, fb_span_start, depth, max_depth)?
+            } else if std.text.eq_ignore_ascii_case(owned_name, "nth-of-type")
+                || std.text.eq_ignore_ascii_case(owned_name, "nth-last-of-type") {
+                parse_nth_pseudo_arg(fb.value.view_of(), false, fb_span_start, depth, max_depth)?
+            } else {
+                .Raw(trim_component_values(fb.value.view_of()))
+            }
+            pos += 1u64
+            .PseudoClass { name: owned_name, args: .Some(arg) }
+        },
+        _ => fail .InvalidPseudoSelector { at: values[pos].span().start },
+    }
+}
+
+/// Parse one `CompoundSelector` (one or more contiguous simple selectors without whitespace).
+priv fn parse_compound_selector(
+    values: [ComponentValue],
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+) -> CompoundSelector fails { CssError } {
+    let parts: Vec<SimpleSelector> = []
+    let n: u64 = values.len()
+    let start_pos: u64 = pos
+
+    while pos < n {
+        let cur: view ComponentValue = values[pos]
+        if cur.is_whitespace() || cv_is_comma(cur) {
+            break
+        }
+        // Combinators end the compound selector.
+        if cv_is_delim(cur, 0x3Eu32) || cv_is_delim(cur, 0x2Bu32) || cv_is_delim(cur, 0x7Eu32) {
+            break
+        }
+        if cv_is_delim(cur, 0x2Au32) {
+            // `*` or `*|type` or `*|**`
+            if pos + 2u64 < n && cv_is_delim(values[pos + 1u64], 0x7Cu32) {
+                pos += 2u64
+                if cv_is_delim(values[pos], 0x2Au32) {
+                    pos += 1u64
+                    parts.push(.Universal)
+                } else {
+                    let tname: str = match values[pos] {
+                        .Token(st) => match st.token {
+                            .Ident(s) => "*|${s}",
+                            _ => fail .InvalidSelector { at: st.span.start },
+                        },
+                        _ => fail .InvalidSelector { at: values[pos].span().start },
+                    }
+                    pos += 1u64
+                    parts.push(.Type(tname))
+                }
+            } else {
+                pos += 1u64
+                parts.push(.Universal)
+            }
+        } else if cv_is_delim(cur, 0x7Cu32) {
+            // `|type` or `|*`
+            pos += 1u64
+            if pos >= n {
+                fail .InvalidSelector { at: cur.span().start }
+            }
+            if cv_is_delim(values[pos], 0x2Au32) {
+                pos += 1u64
+                parts.push(.Universal)
+            } else {
+                let tname: str = match values[pos] {
+                    .Token(st) => match st.token {
+                        .Ident(s) => s.clone(),
+                        _ => fail .InvalidSelector { at: st.span.start },
+                    },
+                    _ => fail .InvalidSelector { at: values[pos].span().start },
+                }
+                pos += 1u64
+                parts.push(.Type(tname))
+            }
+        } else if cv_is_delim(cur, 0x2Eu32) {
+            // `.class`
+            let dot_at: u64 = cur.span().start
+            pos += 1u64
+            if pos >= n {
+                fail .InvalidSelector { at: dot_at }
+            }
+            let cls: str = match values[pos] {
+                .Token(st) => match st.token {
+                    .Ident(s) => s.clone(),
+                    _ => fail .InvalidSelector { at: st.span.start },
+                },
+                _ => fail .InvalidSelector { at: values[pos].span().start },
+            }
+            pos += 1u64
+            parts.push(.Class(cls))
+        } else if cv_is_delim(cur, 0x26u32) {
+            // CSS Nesting Level 1 `&`
+            pos += 1u64
+            parts.push(.Nesting)
+        } else if cv_is_colon(cur) {
+            let ps: SimpleSelector = parse_pseudo_selector(values, mut pos, depth, max_depth)?
+            parts.push(move ps)
+        } else {
+            match cur {
+                .Token(st) => match st.token {
+                    .Ident(name) => {
+                        let owned_name: str = name.clone()
+                        pos += 1u64
+                        if pos + 1u64 < n && cv_is_delim(values[pos], 0x7Cu32) {
+                            pos += 1u64
+                            if cv_is_delim(values[pos], 0x2Au32) {
+                                pos += 1u64
+                                parts.push(.Universal)
+                            } else {
+                                let local_t: str = match values[pos] {
+                                    .Token(st2) => match st2.token {
+                                        .Ident(s2) => "${owned_name}|${s2}",
+                                        _ => fail .InvalidSelector { at: st2.span.start },
+                                    },
+                                    _ => fail .InvalidSelector { at: values[pos].span().start },
+                                }
+                                pos += 1u64
+                                parts.push(.Type(local_t))
+                            }
+                        } else {
+                            parts.push(.Type(owned_name))
+                        }
+                    },
+                    .Hash { value, is_id } => {
+                        if !is_id {
+                            fail .InvalidSelector { at: st.span.start }
+                        }
+                        let owned_id: str = value.clone()
+                        pos += 1u64
+                        parts.push(.Id(owned_id))
+                    },
+                    _ => fail .InvalidSelector { at: st.span.start },
+                },
+                .SimpleBlock(sb) => {
+                    if sb.kind is .Square {
+                        let attr: SimpleSelector = parse_attribute_selector(sb)?
+                        pos += 1u64
+                        parts.push(move attr)
+                    } else {
+                        fail .InvalidSelector { at: sb.span.start }
+                    }
+                },
+                _ => fail .InvalidSelector { at: cur.span().start },
+            }
+        }
+    }
+
+    if parts.len() == 0u64 {
+        let at: u64 = if start_pos < n { values[start_pos].span().start } else { 0u64 }
+        fail .InvalidSelector { at }
+    }
+    CompoundSelector { parts }
+}
+
+/// Parse one `ComplexSelector` from `values[0..len]` (no top-level `,` inside).
+priv fn parse_complex_selector_slice(
+    values: [ComponentValue],
+    allow_relative: bool,
+    depth: u64,
+    max_depth: u64,
+) -> ComplexSelector fails { CssError } {
+    let n: u64 = values.len()
+    let pos: u64 = 0u64
+    while pos < n && values[pos].is_whitespace() {
+        pos += 1u64
+    }
+    if pos >= n {
+        fail .EmptySelector
+    }
+    let leading_combinator: Option<Combinator> = .None
+    if allow_relative {
+        if cv_is_delim(values[pos], 0x3Eu32) {
+            leading_combinator = .Some(.Child)
+            pos += 1u64
+        } else if cv_is_delim(values[pos], 0x2Bu32) {
+            leading_combinator = .Some(.NextSibling)
+            pos += 1u64
+        } else if cv_is_delim(values[pos], 0x7Eu32) {
+            leading_combinator = .Some(.SubsequentSibling)
+            pos += 1u64
+        }
+        while pos < n && values[pos].is_whitespace() {
+            pos += 1u64
+        }
+    }
+
+    let head: CompoundSelector = parse_compound_selector(values, mut pos, depth, max_depth)?
+    let tail: Vec<ComplexSelectorPart> = []
+
+    while pos < n {
+        let saw_ws: bool = false
+        while pos < n && values[pos].is_whitespace() {
+            saw_ws = true
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let explicit_comb: Option<Combinator> = if cv_is_delim(values[pos], 0x3Eu32) {
+            pos += 1u64
+            .Some(.Child)
+        } else if cv_is_delim(values[pos], 0x2Bu32) {
+            pos += 1u64
+            .Some(.NextSibling)
+        } else if cv_is_delim(values[pos], 0x7Eu32) {
+            pos += 1u64
+            .Some(.SubsequentSibling)
+        } else {
+            .None
+        }
+        let comb: Combinator = match explicit_comb {
+            .Some(c) => {
+                while pos < n && values[pos].is_whitespace() {
+                    pos += 1u64
+                }
+                if pos >= n {
+                    fail .InvalidSelector { at: values[n - 1u64].span().end }
+                }
+                c
+            },
+            .None => {
+                if !saw_ws {
+                    fail .InvalidSelector { at: values[pos].span().start }
+                }
+                .Descendant
+            },
+        }
+        let next_compound: CompoundSelector = parse_compound_selector(values, mut pos, depth, max_depth)?
+        tail.push(ComplexSelectorPart { combinator: comb, compound: next_compound })
+    }
+
+    ComplexSelector { leading_combinator, head, tail }
+}
+
+/// Internal selector list parser supporting both strict (`SelectorList`, `:not`, `:has`) and
+/// forgiving (`:is`, `:where` per W3C Selectors Level 4 §5.2) modes.
+priv fn parse_selector_list_internal(
+    values: [ComponentValue],
+    forgiving: bool,
+    allow_relative: bool,
+    depth: u64,
+    max_depth: u64,
+) -> SelectorList fails { CssError } {
+    if depth > max_depth {
+        let at: u64 = if values.len() > 0u64 { values[0u64].span().start } else { 0u64 }
+        fail .MaxDepthExceeded { limit: max_depth, at }
+    }
+    let n: u64 = values.len()
+    let selectors: Vec<ComplexSelector> = []
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    let saw_any_non_ws: bool = for k in 0u64..n {
+        if !values[k].is_whitespace() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !saw_any_non_ws {
+        if forgiving {
+            return SelectorList { selectors }
+        }
+        fail .EmptySelector
+    }
+
+    while i <= n {
+        if i == n || cv_is_comma(values[i]) {
+            let seg: [ComponentValue] = values[seg_start..i]
+            if forgiving {
+                let parsed: Result<ComplexSelector, CssError> = try parse_complex_selector_slice(seg, allow_relative, depth, max_depth)
+                if parsed is .Ok(cs) {
+                    selectors.push(move cs)
+                }
+            } else {
+                let cs: ComplexSelector = parse_complex_selector_slice(seg, allow_relative, depth, max_depth)?
+                selectors.push(move cs)
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    if !forgiving && selectors.len() == 0u64 {
+        fail .EmptySelector
+    }
+    SelectorList { selectors }
+}
+
+// --- Public Selector API ---
+
+/// Parse a W3C Selectors Level 4 selector list from pre-parsed `ComponentValue`s (such as a `QualifiedRule.prelude`).
+pub fn parse_selector_list_from_values(values: [ComponentValue]) -> SelectorList fails { CssError } {
+    parse_selector_list_internal(values, false, false, 0u64, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parse a W3C Selectors Level 4 selector list string (e.g. `"ul ol+li, :is(#a, .b)"`).
+pub fn parse_selector_list(src: str) -> SelectorList fails { CssError } {
+    let (vals, warnings): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_bytes(src, ParseOptions.default())
+    for i in 0u64..warnings.len() {
+        if warnings[i].kind == .MaxDepthExceeded {
+            fail .MaxDepthExceeded { limit: DEFAULT_MAX_DEPTH, at: warnings[i].span.start }
+        }
+    }
+    parse_selector_list_internal(vals.view_of(), false, false, 0u64, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parse a single W3C Selectors Level 4 `ComplexSelector` (rejecting comma-separated lists).
+pub fn parse_complex_selector(src: str) -> ComplexSelector fails { CssError } {
+    let list: SelectorList = parse_selector_list(src)?
+    if list.selectors.len() != 1u64 {
+        fail .InvalidSelector { at: 0u64 }
+    }
+    list.selectors[0u64].clone()
+}
+
+/// Parse a selector list string and return its maximum W3C Selectors Level 4 §16 specificity.
+pub fn specificity_of(src: str) -> Specificity fails { CssError } {
+    let list: SelectorList = parse_selector_list(src)?
+    list.max_specificity()
+}
+
+// --- Canonical Selector Formatting ---
+
+priv fn write_simple_selector(mut out: std.bytes.Bytes, s: SimpleSelector) {
+    match s {
+        .Universal => out.push_byte('*'),
+        .Type(name) => out.push_str(name),
+        .Id(id) => {
+            out.push_byte('#')
+            write_escaped_ident(mut out, id)
+        },
+        .Class(cls) => {
+            out.push_byte('.')
+            write_escaped_ident(mut out, cls)
+        },
+        .Attribute { name, op, value, case_insensitive } => {
+            out.push_byte('[')
+            out.push_str(name)
+            if !(op is .Exists) {
+                out.push_str(op.symbol())
+                if value is .Some(v) {
+                    write_escaped_string(mut out, v)
+                }
+                if case_insensitive {
+                    out.push_str(" i")
+                }
+            }
+            out.push_byte(']')
+        },
+        .PseudoClass { name, args } => {
+            out.push_byte(':')
+            write_escaped_ident(mut out, name)
+            if args is .Some(arg) {
+                out.push_byte('(')
+                match arg {
+                    .SelectorList(sl) => write_selector_list(mut out, sl),
+                    .Nth { pattern, of_selector } => {
+                        out.push_str(pattern.format())
+                        if of_selector is .Some(of_sl) {
+                            out.push_str(" of ")
+                            write_selector_list(mut out, of_sl)
+                        }
+                    },
+                    .Raw(cvs) => {
+                        for i in 0u64..cvs.len() {
+                            if cvs.get_view(i) is .Some(cv) {
+                                write_component_value_raw(mut out, cv)
+                            }
+                        }
+                    },
+                }
+                out.push_byte(')')
+            }
+        },
+        .PseudoElement { name, args } => {
+            out.push_str("::")
+            write_escaped_ident(mut out, name)
+            if args is .Some(cvs) {
+                out.push_byte('(')
+                for i in 0u64..cvs.len() {
+                    if cvs.get_view(i) is .Some(cv) {
+                        write_component_value_raw(mut out, cv)
+                    }
+                }
+                out.push_byte(')')
+            }
+        },
+        .Nesting => out.push_byte('&'),
+    }
+}
+
+priv fn write_component_value_raw(mut out: std.bytes.Bytes, cv: ComponentValue) {
+    match cv {
+        .Token(st) => write_css_token(mut out, st.token),
+        .Function(fb) => {
+            write_escaped_ident(mut out, fb.name)
+            out.push_byte('(')
+            for i in 0u64..fb.value.len() {
+                if fb.value.get_view(i) is .Some(child) {
+                    write_component_value_raw(mut out, child)
+                }
+            }
+            out.push_byte(')')
+        },
+        .SimpleBlock(sb) => {
+            out.push_byte(sb.kind.open_byte())
+            for i in 0u64..sb.value.len() {
+                if sb.value.get_view(i) is .Some(child) {
+                    write_component_value_raw(mut out, child)
+                }
+            }
+            out.push_byte(sb.kind.close_byte())
+        },
+    }
+}
+
+priv fn write_compound_selector(mut out: std.bytes.Bytes, c: CompoundSelector) {
+    for i in 0u64..c.parts.len() {
+        if c.parts.get_view(i) is .Some(part) {
+            write_simple_selector(mut out, part)
+        }
+    }
+}
+
+priv fn write_complex_selector(mut out: std.bytes.Bytes, s: ComplexSelector) {
+    if s.leading_combinator is .Some(lc) {
+        match lc {
+            .Descendant => (),
+            .Child => out.push_str("> "),
+            .NextSibling => out.push_str("+ "),
+            .SubsequentSibling => out.push_str("~ "),
+        }
+    }
+    write_compound_selector(mut out, s.head)
+    for i in 0u64..s.tail.len() {
+        if s.tail.get_view(i) is .Some(seg) {
+            out.push_str(seg.combinator.symbol())
+            write_compound_selector(mut out, seg.compound)
+        }
+    }
+}
+
+priv fn write_selector_list(mut out: std.bytes.Bytes, list: SelectorList) {
+    for i in 0u64..list.selectors.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        if list.selectors.get_view(i) is .Some(sel) {
+            write_complex_selector(mut out, sel)
+        }
+    }
+}
+
+/// Format a `ComplexSelector` into canonical CSS selector syntax.
+pub fn ComplexSelector.format(s: ComplexSelector) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    write_complex_selector(mut out, s)
+    out.to_str() ?? ""
+}
+
+/// Format a `SelectorList` into canonical CSS selector list syntax.
+pub fn SelectorList.format(list: SelectorList) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_selector_list(mut out, list)
+    out.to_str() ?? ""
+}

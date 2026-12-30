@@ -1,0 +1,892 @@
+/// CSS Minifier (`minify_css`), Canonical Pretty Formatter (`format_css`),
+/// ComponentValue Formatter, and RFC 8259 JSON Exporter (`to_json` via `std.json.Writer`).
+namespace css_syntax
+
+// --- Minifier Options & Token-Separation Table (W3C CSS Syntax L3 §9) ---
+
+/// Configuration options for `minify_css_with_options`.
+@derive(Copy, Eq, Show)
+pub struct MinifyOptions {
+    /// Preserve `/*! ... */` license comments (default: `true`).
+    pub preserve_license_comments: bool = true,
+    /// Shorten 6/8-digit hex colors (`#aabbcc` -> `#abc`, `#aabbccdd` -> `#abcd`) in declaration values (default: `true`).
+    pub shorten_hex_colors: bool = true,
+    /// Shorten zero length dimensions (`0px` -> `0`, `0em` -> `0`, etc.) outside `calc()`/`min()`/`max()`/`clamp()` and custom properties (default: `true`).
+    pub shorten_zero_units: bool = true,
+    /// Drop redundant semicolons immediately before `}` (default: `true`).
+    pub drop_trailing_semicolon: bool = true,
+}
+
+/// Default minifier options (preserve `/*! ... */`, shorten hex colors, shorten zero lengths, drop trailing `;`).
+pub fn MinifyOptions.default() -> MinifyOptions {
+    MinifyOptions {
+        preserve_license_comments: true,
+        shorten_hex_colors: true,
+        shorten_zero_units: true,
+        drop_trailing_semicolon: true,
+    }
+}
+
+priv const CTX_TOP: u8 = 0u8
+priv const CTX_STYLE: u8 = 1u8
+priv const CTX_AT_RULES: u8 = 2u8
+priv const CTX_KEYFRAMES: u8 = 3u8
+
+priv const PAREN_NORMAL: u8 = 0u8
+priv const PAREN_MATH: u8 = 1u8
+priv const PAREN_VAR: u8 = 2u8
+
+priv fn is_math_function_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "calc")
+        || std.text.eq_ignore_ascii_case(name, "min")
+        || std.text.eq_ignore_ascii_case(name, "max")
+        || std.text.eq_ignore_ascii_case(name, "clamp")
+        || std.text.eq_ignore_ascii_case(name, "abs")
+        || std.text.eq_ignore_ascii_case(name, "sign")
+        || std.text.eq_ignore_ascii_case(name, "round")
+        || std.text.eq_ignore_ascii_case(name, "mod")
+        || std.text.eq_ignore_ascii_case(name, "rem")
+}
+
+/// Length units whose zero value (`0<unit>`) is equivalent to unitless `0` outside math functions
+/// and custom properties. Never strips `%`, time (`s`/`ms`), angles (`deg`/`rad`/`grad`/`turn`),
+/// frequencies (`hz`/`khz`), resolutions (`dpi`/`dpcm`/`dppx`), or grid `fr`.
+priv fn is_zero_strippable_length_unit(unit: str) -> bool {
+    std.text.eq_ignore_ascii_case(unit, "px")
+        || std.text.eq_ignore_ascii_case(unit, "em")
+        || std.text.eq_ignore_ascii_case(unit, "rem")
+        || std.text.eq_ignore_ascii_case(unit, "ex")
+        || std.text.eq_ignore_ascii_case(unit, "ch")
+        || std.text.eq_ignore_ascii_case(unit, "vw")
+        || std.text.eq_ignore_ascii_case(unit, "vh")
+        || std.text.eq_ignore_ascii_case(unit, "vmin")
+        || std.text.eq_ignore_ascii_case(unit, "vmax")
+        || std.text.eq_ignore_ascii_case(unit, "cm")
+        || std.text.eq_ignore_ascii_case(unit, "mm")
+        || std.text.eq_ignore_ascii_case(unit, "q")
+        || std.text.eq_ignore_ascii_case(unit, "in")
+        || std.text.eq_ignore_ascii_case(unit, "pc")
+        || std.text.eq_ignore_ascii_case(unit, "pt")
+        || std.text.eq_ignore_ascii_case(unit, "svw")
+        || std.text.eq_ignore_ascii_case(unit, "svh")
+        || std.text.eq_ignore_ascii_case(unit, "lvw")
+        || std.text.eq_ignore_ascii_case(unit, "lvh")
+        || std.text.eq_ignore_ascii_case(unit, "dvw")
+        || std.text.eq_ignore_ascii_case(unit, "dvh")
+        || std.text.eq_ignore_ascii_case(unit, "vi")
+        || std.text.eq_ignore_ascii_case(unit, "vb")
+        || std.text.eq_ignore_ascii_case(unit, "lh")
+        || std.text.eq_ignore_ascii_case(unit, "rlh")
+        || std.text.eq_ignore_ascii_case(unit, "cqw")
+        || std.text.eq_ignore_ascii_case(unit, "cqh")
+        || std.text.eq_ignore_ascii_case(unit, "cqi")
+        || std.text.eq_ignore_ascii_case(unit, "cqb")
+}
+
+/// Try shortening a 6- or 8-digit hex hash body (`aabbcc` -> `abc`, `aabbccdd` -> `abcd`).
+priv fn try_shorten_hex(value: str) -> Option<str> {
+    let n: u64 = value.len()
+    if n != 6u64 && n != 8u64 {
+        return .None
+    }
+    for i in 0u64..n {
+        if !std.text.is_ascii_hexdigit(value.byte(i)) {
+            return .None
+        }
+    }
+    let b0: u8 = std.text.ascii_lower(value.byte(0u64))
+    let b1: u8 = std.text.ascii_lower(value.byte(1u64))
+    let b2: u8 = std.text.ascii_lower(value.byte(2u64))
+    let b3: u8 = std.text.ascii_lower(value.byte(3u64))
+    let b4: u8 = std.text.ascii_lower(value.byte(4u64))
+    let b5: u8 = std.text.ascii_lower(value.byte(5u64))
+    if b0 != b1 || b2 != b3 || b4 != b5 {
+        return .None
+    }
+    if n == 6u64 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+        out.push_byte(b0)
+        out.push_byte(b2)
+        out.push_byte(b4)
+        return .Some(out.to_str() ?? "")
+    }
+    let b6: u8 = std.text.ascii_lower(value.byte(6u64))
+    let b7: u8 = std.text.ascii_lower(value.byte(7u64))
+    if b6 != b7 {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    out.push_byte(b0)
+    out.push_byte(b2)
+    out.push_byte(b4)
+    out.push_byte(b6)
+    .Some(out.to_str() ?? "")
+}
+
+@inline
+priv fn tok_ends_like_ident(t: CssToken) -> bool {
+    t is .Ident(_) || t is .AtKeyword(_) || t is .Hash { .. } || t is .Dimension { .. }
+}
+
+@inline
+priv fn tok_starts_like_ident_or_num(t: CssToken) -> bool {
+    t is .Ident(_)
+        || t is .Function(_)
+        || t is .Url(_)
+        || t is .BadUrl
+        || t is .Number { .. }
+        || t is .Percentage { .. }
+        || t is .Dimension { .. }
+        || t is .Cdc
+        || t == .Delim(0x2Du32)
+}
+
+/// True iff concatenating `prev` directly before `next` with no separator would change W3C CSS
+/// tokenization (W3C CSS Syntax Level 3 §9 serialization table).
+priv fn needs_space_between(prev: CssToken, next: CssToken) -> bool {
+    if prev is .Ident(_) && next is .LeftParen {
+        return true
+    }
+    if tok_ends_like_ident(prev) && tok_starts_like_ident_or_num(next) {
+        return true
+    }
+    if prev is .Number { .. } {
+        if tok_starts_like_ident_or_num(next) || next == .Delim(0x25u32) || next == .Delim(0x2Eu32) {
+            return true
+        }
+    }
+    if prev == .Delim(0x23u32) && tok_starts_like_ident_or_num(next) {
+        return true
+    }
+    if prev == .Delim(0x40u32) && (next is .Ident(_) || next is .Function(_) || next is .Url(_) || next is .BadUrl || next == .Delim(0x2Du32)) {
+        return true
+    }
+    if prev == .Delim(0x2Eu32) && (next is .Number { .. } || next is .Percentage { .. } || next is .Dimension { .. }) {
+        return true
+    }
+    if prev == .Delim(0x2Bu32) && (next is .Number { .. } || next is .Percentage { .. } || next is .Dimension { .. } || next == .Delim(0x2Eu32)) {
+        return true
+    }
+    if prev == .Delim(0x2Du32) && (tok_starts_like_ident_or_num(next) || next == .Delim(0x3Eu32) || next == .Delim(0x2Eu32)) {
+        return true
+    }
+    if prev == .Delim(0x3Cu32) && next == .Delim(0x21u32) {
+        return true
+    }
+    if prev == .Delim(0x2Fu32) && next == .Delim(0x2Au32) {
+        return true
+    }
+    if prev == .Delim(0x5Cu32) {
+        return true
+    }
+    if prev is .Cdo && next == .Delim(0x2Du32) {
+        return true
+    }
+    false
+}
+
+/// Look ahead from `start` inside a style block to determine whether the upcoming statement is a
+/// declaration (`(true, is_custom_prop)`) or a nested rule/at-rule (`(false, false)`).
+priv fn lookahead_is_declaration(tokens: [SpannedToken], start: u64) -> (bool, bool) {
+    let n: u64 = tokens.len()
+    let i: u64 = start
+    while i < n && tokens[i].token is .Whitespace {
+        i += 1u64
+    }
+    if i >= n {
+        return (false, false)
+    }
+    let is_custom: bool = match tokens[i].token {
+        .Ident(name) => is_valid_custom_property(name),
+        _ => return (false, false),
+    }
+    i += 1u64
+    while i < n && tokens[i].token is .Whitespace {
+        i += 1u64
+    }
+    if i >= n || !(tokens[i].token is .Colon) {
+        return (false, false)
+    }
+    if is_custom {
+        return (true, true)
+    }
+    // Scan past `:` tracking `(...)` and `[...]`: if we hit `{` at nesting 0 before `;` or `}`,
+    // this is a nested qualified rule (e.g. `a:hover { ... }`), NOT a declaration.
+    i += 1u64
+    let paren_depth: u64 = 0u64
+    let sq_depth: u64 = 0u64
+    while i < n {
+        match tokens[i].token {
+            .LeftParen | .Function(_) => paren_depth += 1u64,
+            .RightParen => if paren_depth > 0u64 { paren_depth -= 1u64 },
+            .LeftSquare => sq_depth += 1u64,
+            .RightSquare => if sq_depth > 0u64 { sq_depth -= 1u64 },
+            .Semicolon | .RightCurly => {
+                if paren_depth == 0u64 && sq_depth == 0u64 {
+                    return (true, false)
+                }
+            },
+            .LeftCurly => {
+                if paren_depth == 0u64 && sq_depth == 0u64 {
+                    return (false, false)
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    (true, false)
+}
+
+@inline
+priv fn is_selector_combinator_delim(t: CssToken) -> bool {
+    t == .Delim(0x3Eu32) || t == .Delim(0x2Bu32) || t == .Delim(0x7Eu32)
+}
+
+/// Decide whether a `<whitespace-token>` between `prev` and `next` is safe to drop during minification.
+priv fn can_drop_whitespace(
+    prev: CssToken,
+    next: CssToken,
+    in_decl_name: bool,
+    in_decl_value: bool,
+    in_custom_prop: bool,
+    in_math_fn: bool,
+    in_var_fn: bool,
+    paren_depth: u64,
+) -> bool {
+    if needs_space_between(prev, next) {
+        return false
+    }
+    // Preserve space-only custom property value (`--empty: ;`) and empty space fallback (`var(--x, )`).
+    if in_custom_prop && prev is .Colon && (next is .Semicolon || next is .RightCurly) {
+        return false
+    }
+    if in_var_fn && prev is .Comma && next is .RightParen {
+        return false
+    }
+    // Always safe around `{`, `}`, `;`, and `,`.
+    if prev is .LeftCurly || prev is .RightCurly || prev is .Semicolon || prev is .Comma {
+        return true
+    }
+    if next is .LeftCurly || next is .RightCurly || next is .Semicolon || next is .Comma {
+        return true
+    }
+    // Safe right after `(`, `Function(`, `[` and right before `)`, `]`.
+    if prev is .LeftParen || prev is .Function(_) || prev is .LeftSquare {
+        return true
+    }
+    if next is .RightParen || next is .RightSquare {
+        return true
+    }
+    // Safe around `:` in declarations or parenthesized media/supports feature queries,
+    // NEVER before `:` in a selector prelude (preserves `div :hover`).
+    if prev is .Colon && (in_decl_value || paren_depth > 0u64) {
+        return true
+    }
+    if next is .Colon && (in_decl_name || paren_depth > 0u64) {
+        return true
+    }
+    // Safe around `!` for `!important` inside declaration values.
+    if in_decl_value && next == .Delim(0x21u32) {
+        return true
+    }
+    if in_decl_value && prev == .Delim(0x21u32) {
+        if next is .Ident(w) && std.text.eq_ignore_ascii_case(w, "important") {
+            return true
+        }
+    }
+    // Safe around selector combinators `>`, `+`, `~` outside math functions and declaration values.
+    if !in_math_fn && !in_decl_value {
+        if is_selector_combinator_delim(prev) || is_selector_combinator_delim(next) {
+            return true
+        }
+    }
+    false
+}
+
+/// Minify CSS source according to `opts`: strips comments (preserving `/*! ... */` when enabled),
+/// safely collapses whitespace around delimiters/combinators while keeping mandatory spaces in
+/// `calc(...)` and descendant selectors, drops trailing `;` before `}`, shortens hex colors
+/// (`#aabbcc` -> `#abc`) in declaration values, and shortens zero lengths (`0px` -> `0`) safely.
+/// Strictly idempotent: `minify_css_with_options(minify_css_with_options(s, opts), opts) == minify_css_with_options(s, opts)`.
+pub fn minify_css_with_options(src: str, opts: MinifyOptions) -> str {
+    let TokenizeResult { tokens, license_comments, .. } = tokenize_bytes_full(src)
+    let n: u64 = tokens.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+
+    let block_stack: Vec<u8> = [CTX_TOP]
+    let paren_stack: Vec<u8> = []
+    let pending_at_name: Option<str> = .None
+    let at_stmt_start: bool = true
+    let in_decl_name: bool = false
+    let in_decl_value: bool = false
+    let in_custom_prop: bool = false
+
+    let prev_emitted: Option<CssToken> = .None
+    let pending_ws: bool = false
+    let lic_idx: u64 = 0u64
+
+    for i in 0u64..n {
+        // Emit any preserved `/*! ... */` license comments anchored at token index `i`.
+        if opts.preserve_license_comments {
+            while lic_idx < license_comments.len() && license_comments[lic_idx].token_index == i {
+                out.push_str(license_comments[lic_idx].text)
+                prev_emitted = .None
+                pending_ws = false
+                lic_idx += 1u64
+            }
+        }
+
+        let cur_tok: view CssToken = tokens[i].token
+        if cur_tok is .Whitespace {
+            pending_ws = true
+            continue
+        }
+
+        // Determine current block context.
+        let cur_ctx: u8 = if block_stack.len() > 0u64 {
+            block_stack[block_stack.len() - 1u64]
+        } else {
+            CTX_TOP
+        }
+
+        // At statement start inside a style block, classify declaration vs nested rule.
+        if at_stmt_start && cur_ctx == CTX_STYLE && paren_stack.len() == 0u64 {
+            if !(cur_tok is .RightCurly || cur_tok is .Semicolon) {
+                let (is_decl, is_cp): (bool, bool) = lookahead_is_declaration(tokens.view_of(), i)
+                in_decl_name = is_decl
+                in_decl_value = false
+                in_custom_prop = is_cp
+                at_stmt_start = false
+            }
+        }
+
+        // Drop trailing `;` (including runs like `;;; }`) before `}` and redundant empty `;` inside style blocks.
+        if opts.drop_trailing_semicolon && cur_tok is .Semicolon && paren_stack.len() == 0u64 {
+            let next_non_ws_semi: Option<u64> = for j in (i + 1u64)..n {
+                if !(tokens[j].token is .Whitespace || tokens[j].token is .Semicolon) {
+                    break .Some(j)
+                }
+            } else {
+                .None
+            }
+            let followed_by_rcurly: bool = match next_non_ws_semi {
+                .Some(j) => tokens[j].token is .RightCurly,
+                .None => false,
+            }
+            let redundant_empty: bool = match prev_emitted {
+                .Some(.LeftCurly) => true,
+                .Some(.Semicolon) => true,
+                _ => false,
+            }
+            if followed_by_rcurly || redundant_empty {
+                in_decl_name = false
+                in_decl_value = false
+                in_custom_prop = false
+                pending_at_name = .None
+                at_stmt_start = true
+                continue
+            }
+        }
+
+        // Check math / var paren states.
+        let in_math_fn: bool = paren_stack.len() > 0u64 && paren_stack[paren_stack.len() - 1u64] == PAREN_MATH
+        let in_var_fn: bool = paren_stack.len() > 0u64 && paren_stack[paren_stack.len() - 1u64] == PAREN_VAR
+
+        // Build potentially shortened token for emission & pair-separation checking.
+        let emit_tok: CssToken = match cur_tok {
+            .Hash { value, is_id } => {
+                if opts.shorten_hex_colors && in_decl_value {
+                    match try_shorten_hex(value) {
+                        .Some(short_hex) => {
+                            let short_is_id: bool = is_valid_css_ident(short_hex)
+                            .Hash { value: short_hex, is_id: short_is_id }
+                        },
+                        .None => .Hash { value: value.clone(), is_id },
+                    }
+                } else {
+                    .Hash { value: value.clone(), is_id }
+                }
+            },
+            .Dimension { value, is_int, unit, raw } => {
+                if opts.shorten_zero_units
+                    && in_decl_value
+                    && !in_custom_prop
+                    && !in_math_fn
+                    && value == 0.0
+                    && is_zero_strippable_length_unit(unit) {
+                    .Number { value: 0.0, is_int: true, raw: "0" }
+                } else {
+                    .Dimension { value, is_int, unit: unit.clone(), raw: raw.clone() }
+                }
+            },
+            _ => cur_tok.to_owned(),
+        }
+
+        // Decide whether to emit a separating space before `emit_tok`.
+        if prev_emitted is .Some(prev) {
+            if pending_ws {
+                if !can_drop_whitespace(
+                    prev,
+                    emit_tok,
+                    in_decl_name,
+                    in_decl_value,
+                    in_custom_prop,
+                    in_math_fn,
+                    in_var_fn,
+                    paren_stack.len(),
+                ) {
+                    out.push_byte(' ')
+                }
+            } else if needs_space_between(prev, emit_tok) {
+                out.push_byte(' ')
+            }
+        }
+        pending_ws = false
+
+        write_css_token(mut out, emit_tok)
+
+        // Advance parser context state machines.
+        match emit_tok {
+            .AtKeyword(name) => {
+                if paren_stack.len() == 0u64 {
+                    pending_at_name = .Some(name.clone())
+                    in_decl_name = false
+                    in_decl_value = false
+                    in_custom_prop = false
+                    at_stmt_start = false
+                }
+            },
+            .Colon => {
+                if paren_stack.len() == 0u64 && in_decl_name {
+                    in_decl_name = false
+                    in_decl_value = true
+                }
+            },
+            .Semicolon => {
+                if paren_stack.len() == 0u64 {
+                    in_decl_name = false
+                    in_decl_value = false
+                    in_custom_prop = false
+                    pending_at_name = .None
+                    at_stmt_start = true
+                }
+            },
+            .LeftCurly => {
+                let next_ctx: u8 = if cur_ctx == CTX_KEYFRAMES {
+                    CTX_STYLE
+                } else {
+                    match pending_at_name {
+                        .Some(aname) => match classify_at_rule(aname) {
+                            .ConditionalGroup => if cur_ctx == CTX_STYLE { CTX_STYLE } else { CTX_AT_RULES },
+                            .Keyframes => CTX_KEYFRAMES,
+                            _ => CTX_STYLE,
+                        },
+                        .None => CTX_STYLE,
+                    }
+                }
+                block_stack.push(next_ctx)
+                pending_at_name = .None
+                in_decl_name = false
+                in_decl_value = false
+                in_custom_prop = false
+                at_stmt_start = true
+            },
+            .RightCurly => {
+                if block_stack.len() > 1u64 {
+                    block_stack.truncate(block_stack.len() - 1u64)
+                }
+                pending_at_name = .None
+                in_decl_name = false
+                in_decl_value = false
+                in_custom_prop = false
+                at_stmt_start = true
+            },
+            .Function(fname) => {
+                let pkind: u8 = if in_math_fn || is_math_function_name(fname) {
+                    PAREN_MATH
+                } else if std.text.eq_ignore_ascii_case(fname, "var") {
+                    PAREN_VAR
+                } else {
+                    PAREN_NORMAL
+                }
+                paren_stack.push(pkind)
+            },
+            .LeftParen => {
+                let pkind: u8 = if in_math_fn { PAREN_MATH } else { PAREN_NORMAL }
+                paren_stack.push(pkind)
+            },
+            .RightParen => {
+                if paren_stack.len() > 0u64 {
+                    paren_stack.truncate(paren_stack.len() - 1u64)
+                }
+            },
+            _ => (),
+        }
+
+        prev_emitted = .Some(move emit_tok)
+    }
+
+    // Emit any trailing `/*! ... */` license comments at EOF.
+    if opts.preserve_license_comments {
+        while lic_idx < license_comments.len() {
+            out.push_str(license_comments[lic_idx].text)
+            lic_idx += 1u64
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+/// Minify CSS source with default options (preserving `/*! ... */` license comments, shortening
+/// hex colors `#aabbcc` -> `#abc` and zero lengths `0px` -> `0`, dropping trailing `;` before `}`,
+/// and keeping mandatory spaces in `calc(...)` and descendant selectors).
+pub fn minify_css(src: str) -> str {
+    minify_css_with_options(src, MinifyOptions.default())
+}
+
+// --- Pretty Formatter (`format_css`) ---
+
+priv fn write_indent(mut out: std.bytes.Bytes, level: u64, indent: u64) {
+    let spaces: u64 = level * indent
+    for _ in 0u64..spaces {
+        out.push_byte(' ')
+    }
+}
+
+/// Write a sequence of `ComponentValue`s cleanly with token separation (used by `format_css` and `vars`).
+pub fn write_component_values(mut out: std.bytes.Bytes, values: [ComponentValue]) {
+    let prev_tok: Option<CssToken> = .None
+    for i in 0u64..values.len() {
+        let cv: view ComponentValue = values[i]
+        match cv {
+            .Token(st) => {
+                if st.token is .Whitespace {
+                    out.push_byte(' ')
+                    prev_tok = .Some(.Whitespace)
+                } else {
+                    if prev_tok is .Some(pt) && !(pt is .Whitespace) && needs_space_between(pt, st.token) {
+                        out.push_byte(' ')
+                    }
+                    write_css_token(mut out, st.token)
+                    prev_tok = .Some(st.token.clone())
+                }
+            },
+            .Function(fb) => {
+                let fn_tok: CssToken = .Function(fb.name.clone())
+                if prev_tok is .Some(pt) && !(pt is .Whitespace) && needs_space_between(pt, fn_tok) {
+                    out.push_byte(' ')
+                }
+                write_escaped_ident(mut out, fb.name)
+                out.push_byte('(')
+                write_component_values(mut out, fb.value.view_of())
+                out.push_byte(')')
+                prev_tok = .Some(.RightParen)
+            },
+            .SimpleBlock(sb) => {
+                let open_tok: CssToken = match sb.kind {
+                    .Curly => .LeftCurly,
+                    .Square => .LeftSquare,
+                    .Paren => .LeftParen,
+                }
+                if prev_tok is .Some(pt) && !(pt is .Whitespace) && needs_space_between(pt, open_tok) {
+                    out.push_byte(' ')
+                }
+                out.push_byte(sb.kind.open_byte())
+                write_component_values(mut out, sb.value.view_of())
+                out.push_byte(sb.kind.close_byte())
+                let close_tok: CssToken = match sb.kind {
+                    .Curly => .RightCurly,
+                    .Square => .RightSquare,
+                    .Paren => .RightParen,
+                }
+                prev_tok = .Some(close_tok)
+            },
+        }
+    }
+}
+
+/// Format a slice of `ComponentValue`s into a CSS string.
+pub fn format_component_values(values: [ComponentValue]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    write_component_values(mut out, values)
+    out.to_str() ?? ""
+}
+
+priv fn write_declaration_pretty(mut out: std.bytes.Bytes, d: Declaration, level: u64, indent: u64) {
+    write_indent(mut out, level, indent)
+    write_escaped_ident(mut out, d.name)
+    out.push_str(": ")
+    write_component_values(mut out, d.value.view_of())
+    if d.important {
+        out.push_str(" !important")
+    }
+    out.push_str(";\n")
+}
+
+priv fn write_rule_pretty(mut out: std.bytes.Bytes, r: Rule, level: u64, indent: u64) {
+    match r {
+        .QualifiedRule { prelude, declarations, nested_rules, .. } => {
+            write_indent(mut out, level, indent)
+            write_component_values(mut out, prelude.view_of())
+            if declarations.len() == 0u64 && nested_rules.len() == 0u64 {
+                out.push_str(" {}\n")
+                return
+            }
+            out.push_str(" {\n")
+            for i in 0u64..declarations.len() {
+                if declarations.get_view(i) is .Some(d) {
+                    write_declaration_pretty(mut out, d, level + 1u64, indent)
+                }
+            }
+            for j in 0u64..nested_rules.len() {
+                if nested_rules.get_view(j) is .Some(nr) {
+                    write_rule_pretty(mut out, nr, level + 1u64, indent)
+                }
+            }
+            write_indent(mut out, level, indent)
+            out.push_str("}\n")
+        },
+        .AtRule { name, prelude, block, nested_rules, declarations, .. } => {
+            write_indent(mut out, level, indent)
+            out.push_byte('@')
+            write_escaped_ident(mut out, name)
+            if prelude.len() > 0u64 {
+                out.push_byte(' ')
+                write_component_values(mut out, prelude.view_of())
+            }
+            match block {
+                .None => out.push_str(";\n"),
+                .Some(sb) => {
+                    if declarations.len() == 0u64 && nested_rules.len() == 0u64 {
+                        if sb.value.len() == 0u64 {
+                            out.push_str(" {}\n")
+                        } else {
+                            out.push_str(" { ")
+                            let trimmed: Vec<ComponentValue> = trim_component_values(sb.value.view_of())
+                            write_component_values(mut out, trimmed.view_of())
+                            out.push_str(" }\n")
+                        }
+                        return
+                    }
+                    out.push_str(" {\n")
+                    for i in 0u64..declarations.len() {
+                        if declarations.get_view(i) is .Some(d) {
+                            write_declaration_pretty(mut out, d, level + 1u64, indent)
+                        }
+                    }
+                    for j in 0u64..nested_rules.len() {
+                        if nested_rules.get_view(j) is .Some(nr) {
+                            write_rule_pretty(mut out, nr, level + 1u64, indent)
+                        }
+                    }
+                    write_indent(mut out, level, indent)
+                    out.push_str("}\n")
+                },
+            }
+        },
+    }
+}
+
+/// Pretty-print a parsed `Stylesheet` with `indent` spaces per nesting level.
+pub fn format_css(stylesheet: Stylesheet, indent: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let n: u64 = stylesheet.rules.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        if stylesheet.rules.get_view(i) is .Some(r) {
+            write_rule_pretty(mut out, r, 0u64, indent)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// --- RFC 8259 JSON Export via `std.json.Writer` ---
+
+priv fn write_span_json(mut w: std.json.Writer, span: Span) {
+    w.begin_object()
+    w.field_u64("start", span.start)
+    w.field_u64("end", span.end)
+    w.end_object()
+}
+
+priv fn write_token_json(mut w: std.json.Writer, st: SpannedToken) {
+    w.begin_object()
+    w.field_str("kind", st.token.kind_name())
+    w.key("span")
+    write_span_json(mut w, st.span)
+    match st.token {
+        .Ident(s) => w.field_str("value", s),
+        .Function(s) => w.field_str("name", s),
+        .AtKeyword(s) => w.field_str("name", s),
+        .Hash { value, is_id } => {
+            w.field_str("value", value)
+            w.field_bool("is_id", is_id)
+        },
+        .String(s) => w.field_str("value", s),
+        .Url(s) => w.field_str("value", s),
+        .Delim(cp) => w.field_u64("codepoint", cp.to_u64()),
+        .Number { value, is_int, raw } => {
+            w.field_f64("value", value)
+            w.field_bool("is_int", is_int)
+            w.field_str("raw", raw)
+        },
+        .Percentage { value, raw } => {
+            w.field_f64("value", value)
+            w.field_str("raw", raw)
+        },
+        .Dimension { value, is_int, unit, raw } => {
+            w.field_f64("value", value)
+            w.field_bool("is_int", is_int)
+            w.field_str("unit", unit)
+            w.field_str("raw", raw)
+        },
+        _ => (),
+    }
+    w.end_object()
+}
+
+priv fn write_declaration_json(mut w: std.json.Writer, d: Declaration) {
+    w.begin_object()
+    w.field_str("name", d.name)
+    w.field_str("value", format_component_values(d.value.view_of()))
+    w.field_bool("important", d.important)
+    w.field_bool("custom_property", d.is_custom_property())
+    w.key("span")
+    write_span_json(mut w, d.span)
+    w.end_object()
+}
+
+priv fn write_rule_json(mut w: std.json.Writer, r: Rule) {
+    w.begin_object()
+    match r {
+        .QualifiedRule { prelude, declarations, nested_rules, span, .. } => {
+            w.field_str("type", "qualified_rule")
+            w.field_str("prelude", format_component_values(prelude.view_of()))
+            w.key("span")
+            write_span_json(mut w, span)
+            w.key("declarations")
+            w.begin_array()
+            for i in 0u64..declarations.len() {
+                if declarations.get_view(i) is .Some(d) {
+                    write_declaration_json(mut w, d)
+                }
+            }
+            w.end_array()
+            w.key("nested_rules")
+            w.begin_array()
+            for j in 0u64..nested_rules.len() {
+                if nested_rules.get_view(j) is .Some(nr) {
+                    write_rule_json(mut w, nr)
+                }
+            }
+            w.end_array()
+        },
+        .AtRule { name, prelude, block, nested_rules, declarations, span } => {
+            w.field_str("type", "at_rule")
+            w.field_str("name", name)
+            w.field_str("prelude", format_component_values(prelude.view_of()))
+            w.field_bool("has_block", block.is_some())
+            w.key("span")
+            write_span_json(mut w, span)
+            w.key("declarations")
+            w.begin_array()
+            for i in 0u64..declarations.len() {
+                if declarations.get_view(i) is .Some(d) {
+                    write_declaration_json(mut w, d)
+                }
+            }
+            w.end_array()
+            w.key("nested_rules")
+            w.begin_array()
+            for j in 0u64..nested_rules.len() {
+                if nested_rules.get_view(j) is .Some(nr) {
+                    write_rule_json(mut w, nr)
+                }
+            }
+            w.end_array()
+        },
+    }
+    w.end_object()
+}
+
+/// Serialize a parsed `Stylesheet` AST and summary statistics to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn to_json(stylesheet: Stylesheet) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    let at_count: u64 = 0u64
+    let qual_count: u64 = 0u64
+    for i in 0u64..stylesheet.rules.len() {
+        if stylesheet.rules.get_view(i) is .Some(r) {
+            if r.is_at_rule() {
+                at_count += 1u64
+            } else {
+                qual_count += 1u64
+            }
+        }
+    }
+
+    w.begin_object()
+    w.field_str("type", "stylesheet")
+    w.key("stats")
+    w.begin_object()
+    w.field_u64("rule_count", stylesheet.rule_count())
+    w.field_u64("qualified_rule_count", qual_count)
+    w.field_u64("at_rule_count", at_count)
+    w.field_u64("declaration_count", stylesheet.declaration_count())
+    w.end_object()
+    w.key("rules")
+    w.begin_array()
+    for i in 0u64..stylesheet.rules.len() {
+        if stylesheet.rules.get_view(i) is .Some(r) {
+            write_rule_json(mut w, r)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Serialize a token list to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn tokens_to_json(tokens: [SpannedToken]) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(tokens.len() * 48u64 + 32u64)
+    w.begin_array()
+    for i in 0u64..tokens.len() {
+        write_token_json(mut w, tokens[i])
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Serialize a `SelectorList` and each selector's W3C §16 specificity to compact RFC 8259 JSON.
+pub fn selector_list_to_json(list: SelectorList) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
+    let max_s: Specificity = list.max_specificity()
+    w.begin_object()
+    w.key("max_specificity")
+    w.begin_array()
+    w.u64(max_s.a.to_u64())
+    w.u64(max_s.b.to_u64())
+    w.u64(max_s.c.to_u64())
+    w.end_array()
+    w.key("selectors")
+    w.begin_array()
+    for i in 0u64..list.selectors.len() {
+        if list.selectors.get_view(i) is .Some(sel) {
+            let sp: Specificity = sel.specificity()
+            w.begin_object()
+            w.field_str("selector", sel.format())
+            w.key("specificity")
+            w.begin_array()
+            w.u64(sp.a.to_u64())
+            w.u64(sp.b.to_u64())
+            w.u64(sp.c.to_u64())
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

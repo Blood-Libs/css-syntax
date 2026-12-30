@@ -1,0 +1,266 @@
+/// Comprehensive W3C CSS Syntax Module Level 3 (§5) & CSS Nesting Level 1 parser tests:
+/// at-rules, `!important`, tolerant recovery, CSS Nesting `&`, and `max_depth` nesting guard.
+namespace css_syntax
+
+test "parser parses qualified rules, declarations, and case-insensitive !important" {
+    let css: str = "body { color: #333; margin: 0px 10px !IMPORTANT; background: red!ImPoRtAnT; --gap: 1rem }"
+    let res: ParseResult = parse_stylesheet_with_warnings(css)
+    assert res.warnings.len() == 0u64
+    assert res.stylesheet.rules.len() == 1u64
+    match res.stylesheet.rules[0u64] {
+        .QualifiedRule { prelude, declarations, nested_rules, .. } => {
+            assert format_component_values(prelude.view_of()) == "body"
+            assert nested_rules.len() == 0u64
+            assert declarations.len() == 4u64
+            assert declarations[0u64].name == "color"
+            assert !declarations[0u64].important
+            assert format_component_values(declarations[0u64].value.view_of()) == "#333"
+
+            assert declarations[1u64].name == "margin"
+            assert declarations[1u64].important
+            assert format_component_values(declarations[1u64].value.view_of()) == "0px 10px"
+
+            assert declarations[2u64].name == "background"
+            assert declarations[2u64].important
+            assert format_component_values(declarations[2u64].value.view_of()) == "red"
+
+            assert declarations[3u64].name == "--gap"
+            assert declarations[3u64].is_custom_property()
+            assert !declarations[3u64].important
+        },
+        _ => assert false,
+    }
+}
+
+test "parser handles all standard CSS at-rules (@charset, @import, @media, @supports, @layer, @keyframes, @container, @font-face, @page, @property)" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("@charset \"UTF-8\";\n")
+    b.push_str("@import url(\"reset.css\") layer(base);\n")
+    b.push_str("@layer base, theme;\n")
+    b.push_str("@layer theme { :root { --fg: #111; } }\n")
+    b.push_str("@media (min-width: 768px) { .grid { display: grid; } }\n")
+    b.push_str("@supports (display: grid) { .grid { gap: 1rem; } }\n")
+    b.push_str("@container card (min-width: 400px) { .title { font-size: 2rem; } }\n")
+    b.push_str("@keyframes fadeIn { from { opacity: 0; } 50% { opacity: 0.5; } to { opacity: 1; } }\n")
+    b.push_str("@font-face { font-family: \"Inter\"; src: url(inter.woff2); }\n")
+    b.push_str("@page :first { margin: 2cm; @top-center { content: \"Report\"; } }\n")
+    b.push_str("@property --angle { syntax: \"<angle>\"; inherits: false; initial-value: 0deg; }\n")
+    let css: str = b.to_str() ?? ""
+
+    let res: ParseResult = parse_stylesheet_with_warnings(css)
+    assert res.warnings.len() == 0u64
+    assert res.stylesheet.rules.len() == 11u64
+
+    // @charset (statement, no block)
+    match res.stylesheet.rules[0u64] {
+        .AtRule { name, block, .. } => {
+            assert name == "charset"
+            assert block.is_none()
+        },
+        _ => assert false,
+    }
+    // @import (statement, no block)
+    match res.stylesheet.rules[1u64] {
+        .AtRule { name, block, .. } => {
+            assert name == "import"
+            assert block.is_none()
+        },
+        _ => assert false,
+    }
+    // @layer statement
+    match res.stylesheet.rules[2u64] {
+        .AtRule { name, block, .. } => {
+            assert name == "layer"
+            assert block.is_none()
+        },
+        _ => assert false,
+    }
+    // @layer block with nested rule
+    match res.stylesheet.rules[3u64] {
+        .AtRule { name, nested_rules, .. } => {
+            assert name == "layer"
+            assert nested_rules.len() == 1u64
+        },
+        _ => assert false,
+    }
+    // @media, @supports, @container
+    match res.stylesheet.rules[4u64] {
+        .AtRule { name, nested_rules, .. } => {
+            assert name == "media"
+            assert nested_rules.len() == 1u64
+        },
+        _ => assert false,
+    }
+    match res.stylesheet.rules[5u64] {
+        .AtRule { name, nested_rules, .. } => {
+            assert name == "supports"
+            assert nested_rules.len() == 1u64
+        },
+        _ => assert false,
+    }
+    match res.stylesheet.rules[6u64] {
+        .AtRule { name, nested_rules, .. } => {
+            assert name == "container"
+            assert nested_rules.len() == 1u64
+        },
+        _ => assert false,
+    }
+    // @keyframes has 3 keyframe rules (from, 50%, to)
+    match res.stylesheet.rules[7u64] {
+        .AtRule { name, nested_rules, .. } => {
+            assert name == "keyframes"
+            assert nested_rules.len() == 3u64
+        },
+        _ => assert false,
+    }
+    // @font-face has 2 declarations
+    match res.stylesheet.rules[8u64] {
+        .AtRule { name, declarations, .. } => {
+            assert name == "font-face"
+            assert declarations.len() == 2u64
+        },
+        _ => assert false,
+    }
+    // @page has both 1 declaration (`margin: 2cm`) and 1 nested margin box at-rule (`@top-center`)!
+    match res.stylesheet.rules[9u64] {
+        .AtRule { name, declarations, nested_rules, .. } => {
+            assert name == "page"
+            assert declarations.len() == 1u64
+            assert declarations[0u64].name == "margin"
+            assert nested_rules.len() == 1u64
+            match nested_rules[0u64] {
+                .AtRule { name: mname, declarations: mdecls, .. } => {
+                    assert mname == "top-center"
+                    assert mdecls.len() == 1u64
+                    assert mdecls[0u64].name == "content"
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    // @property has 3 declarations
+    match res.stylesheet.rules[10u64] {
+        .AtRule { name, declarations, .. } => {
+            assert name == "property"
+            assert declarations.len() == 3u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parser supports CSS Nesting Level 1 (&, nested pseudo rules, nested @media, custom props with blocks)" {
+    let css: str = ".card { padding: 1rem; &:hover { color: blue; } & > .title { font-weight: bold; } a:hover { text-decoration: underline; } --raw-block: { a: 1 }; @media (min-width: 600px) { padding: 2rem; &.wide { width: 100%; } } }"
+    let res: ParseResult = parse_stylesheet_with_warnings(css)
+    assert res.warnings.len() == 0u64
+    assert res.stylesheet.rules.len() == 1u64
+    match res.stylesheet.rules[0u64] {
+        .QualifiedRule { declarations, nested_rules, .. } => {
+            // `padding: 1rem` and `--raw-block: { a: 1 }` are declarations!
+            assert declarations.len() == 2u64
+            assert declarations[0u64].name == "padding"
+            assert declarations[1u64].name == "--raw-block"
+            // `&:hover`, `& > .title`, `a:hover`, and nested `@media` are 4 nested rules!
+            assert nested_rules.len() == 4u64
+            match nested_rules[0u64] {
+                .QualifiedRule { prelude, declarations: d0, .. } => {
+                    assert format_component_values(prelude.view_of()) == "&:hover"
+                    assert d0.len() == 1u64
+                    assert d0[0u64].name == "color"
+                },
+                _ => assert false,
+            }
+            match nested_rules[2u64] {
+                .QualifiedRule { prelude, declarations: d2, .. } => {
+                    // `a:hover { ... }` was NOT misparsed as declaration `a: hover`!
+                    assert format_component_values(prelude.view_of()) == "a:hover"
+                    assert d2.len() == 1u64
+                    assert d2[0u64].name == "text-decoration"
+                },
+                _ => assert false,
+            }
+            match nested_rules[3u64] {
+                .AtRule { name, declarations: md, nested_rules: mn, .. } => {
+                    assert name == "media"
+                    assert md.len() == 1u64
+                    assert md[0u64].name == "padding"
+                    assert mn.len() == 1u64
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "parser tolerant error recovery skips broken declarations and rules without aborting stylesheet" {
+    let css: str = "<!-- .a { broken_no_colon; 123: bad; color: green; } } .b { width: 10px; } --> .orphan_no_block"
+    let res: ParseResult = parse_stylesheet_with_warnings(css)
+    // Both `.a` and `.b` survive recovery!
+    assert res.stylesheet.rules.len() == 2u64
+    match res.stylesheet.rules[0u64] {
+        .QualifiedRule { declarations, .. } => {
+            assert declarations.len() == 1u64
+            assert declarations[0u64].name == "color"
+        },
+        _ => assert false,
+    }
+    match res.stylesheet.rules[1u64] {
+        .QualifiedRule { declarations, .. } => {
+            assert declarations.len() == 1u64
+            assert declarations[0u64].name == "width"
+        },
+        _ => assert false,
+    }
+    // Warnings were recorded for broken decls, stray `}`, and orphan rule.
+    assert res.warnings.len() >= 4u64
+}
+
+test "parser max_depth = 64 guard stops pathological nesting (((...))) and {{{...}}} cleanly" {
+    let parens: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+    parens.push_str("a { width: calc")
+    for _ in 0u64..100u64 {
+        parens.push_byte('(')
+    }
+    parens.push_str("1px")
+    for _ in 0u64..100u64 {
+        parens.push_byte(')')
+    }
+    parens.push_str("; } .after { color: red; }")
+    let r1: ParseResult = parse_stylesheet_with_warnings(parens.to_str() ?? "")
+    let saw_depth_warn1: bool = for i in 0u64..r1.warnings.len() {
+        if r1.warnings[i].kind == .MaxDepthExceeded { break true }
+    } else {
+        false
+    }
+    assert saw_depth_warn1
+    assert r1.stylesheet.rules.len() == 2u64
+
+    let curlies: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+    for _ in 0u64..90u64 {
+        curlies.push_str("a { ")
+    }
+    curlies.push_str("color: blue;")
+    for _ in 0u64..90u64 {
+        curlies.push_str(" }")
+    }
+    curlies.push_str(" .tail { opacity: 1; }")
+    let r2: ParseResult = parse_stylesheet_with_warnings(curlies.to_str() ?? "")
+    let saw_depth_warn2: bool = for i in 0u64..r2.warnings.len() {
+        if r2.warnings[i].kind == .MaxDepthExceeded { break true }
+    } else {
+        false
+    }
+    assert saw_depth_warn2
+    assert r2.stylesheet.rules.len() == 2u64
+}
+
+test "parse_declaration_list parses inline style attributes cleanly" {
+    let decls: Vec<Declaration> = parse_declaration_list("display: flex; gap: 8px !important; --x: 42")
+    assert decls.len() == 3u64
+    assert decls[0u64].name == "display"
+    assert decls[1u64].name == "gap"
+    assert decls[1u64].important
+    assert decls[2u64].name == "--x"
+    assert decls[2u64].is_custom_property()
+}
