@@ -1,169 +1,118 @@
 /// W3C CSS Syntax Module Level 3 (§5) & CSS Nesting Level 1 stylesheet, rule,
-/// and declaration parser with tolerant error recovery and `max_depth` nesting guard.
+/// and declaration parser with single-pass streaming tokenization, inlined block/prelude
+/// dispatch loops, fused declaration/`!important` extraction, tolerant error recovery,
+/// and `max_depth` nesting guard.
 namespace css_syntax
 
 /// Default maximum nesting depth for blocks, functions, and nested rules.
 pub const DEFAULT_MAX_DEPTH: u64 = 64u64
 
+priv const STOP_EOF: u8 = 0u8
+priv const STOP_RCURLY: u8 = 1u8
+priv const STOP_RSQUARE: u8 = 2u8
+priv const STOP_RPAREN: u8 = 3u8
+priv const STOP_AT_PRELUDE: u8 = 4u8
+priv const STOP_QUAL_PRELUDE: u8 = 5u8
+
+@inline(always)
+priv fn cv_is_semicolon(cv: ComponentValue) -> bool {
+    match cv {
+        .Token(st) => st.token is .Semicolon,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn cv_is_curly_block(cv: ComponentValue) -> bool {
+    match cv {
+        .SimpleBlock(sb) => sb.kind is .Curly,
+        _ => false,
+    }
+}
+
+/// Fast case-insensitive comparison against ASCII `"important"` (9 bytes).
+@inline(always)
+priv fn is_ascii_important(w: str) -> bool {
+    if w.len() != 9u64 {
+        return false
+    }
+    let bs: [u8] = w
+    (bs[0u64] | 32u8) == 'i'
+        && (bs[1u64] | 32u8) == 'm'
+        && (bs[2u64] | 32u8) == 'p'
+        && (bs[3u64] | 32u8) == 'o'
+        && (bs[4u64] | 32u8) == 'r'
+        && (bs[5u64] | 32u8) == 't'
+        && (bs[6u64] | 32u8) == 'a'
+        && (bs[7u64] | 32u8) == 'n'
+        && (bs[8u64] | 32u8) == 't'
+}
+
+/// Emplace a cloned `ComponentValue` directly into `out`, avoiding the 3-level `noinline`
+/// retain chain and 96-byte stack temporary copies on all non-block tokens.
 @inline
-priv fn is_matching_close(tok: CssToken, kind: BlockKind) -> bool {
-    match kind {
-        .Curly => tok is .RightCurly,
-        .Square => tok is .RightSquare,
-        .Paren => tok is .RightParen,
+priv fn push_cloned_cv(mut out: Vec<ComponentValue>, cv: ComponentValue) {
+    match cv {
+        .Token(st) => {
+            let sp: Span = st.span
+            match st.token {
+                .Ident(s) => out.push(.Token(SpannedToken { token: .Ident(s.clone()), span: sp })),
+                .Dimension { value, is_int, unit, raw } => {
+                    out.push(.Token(SpannedToken {
+                        token: .Dimension { value, is_int, unit: unit.clone(), raw: raw.clone() },
+                        span: sp,
+                    }))
+                },
+                .Whitespace => out.push(.Token(SpannedToken { token: .Whitespace, span: sp })),
+                .Hash { value, is_id } => {
+                    out.push(.Token(SpannedToken { token: .Hash { value: value.clone(), is_id }, span: sp }))
+                },
+                .Number { value, is_int, raw } => {
+                    out.push(.Token(SpannedToken { token: .Number { value, is_int, raw: raw.clone() }, span: sp }))
+                },
+                .Percentage { value, raw } => {
+                    out.push(.Token(SpannedToken { token: .Percentage { value, raw: raw.clone() }, span: sp }))
+                },
+                .String(s) => out.push(.Token(SpannedToken { token: .String(s.clone()), span: sp })),
+                .Url(s) => out.push(.Token(SpannedToken { token: .Url(s.clone()), span: sp })),
+                .Comma => out.push(.Token(SpannedToken { token: .Comma, span: sp })),
+                .Delim(cp) => out.push(.Token(SpannedToken { token: .Delim(cp), span: sp })),
+                .Colon => out.push(.Token(SpannedToken { token: .Colon, span: sp })),
+                .Semicolon => out.push(.Token(SpannedToken { token: .Semicolon, span: sp })),
+                _ => out.push(cv.clone()),
+            }
+        },
+        _ => out.push(cv.clone()),
     }
 }
 
+/// Clone `values[start..end]` directly into a pre-sized `Vec<ComponentValue>` via direct token emplacement.
+@overflow(wrap)
+priv fn clone_cv_range(values: [ComponentValue], start: u64, end: u64) -> Vec<ComponentValue> {
+    let n: u64 = values.len()
+    let lim: u64 = if end <= n { end } else { n }
+    if lim <= start {
+        return []
+    }
+    let out: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(lim - start)
+    let k: u64 = start
+    while k < lim {
+        push_cloned_cv(mut out, values[k])
+        k += 1u64
+    }
+    out
+}
+
+/// Clone a single `ComponentValue` into a 1-element `Vec<ComponentValue>` (avoids 4-slot slab over-alloc + retain chain).
 @inline
-priv fn is_matching_open(tok: CssToken, kind: BlockKind) -> bool {
-    match kind {
-        .Curly => tok is .LeftCurly,
-        .Square => tok is .LeftSquare,
-        .Paren => tok is .LeftParen || tok is .Function(_),
-    }
-}
-
-/// Linearly skip tokens inside an over-deep block or function until its balanced closing token or EOF.
-priv fn skip_balanced_tokens(tokens: [SpannedToken], mut pos: u64, kind: BlockKind) -> u64 {
-    let nesting: u64 = 1u64
-    let last_end: u64 = if pos > 0u64 && pos <= tokens.len() {
-        tokens[pos - 1u64].span.end
-    } else {
-        0u64
-    }
-    while pos < tokens.len() && nesting > 0u64 {
-        let st: view SpannedToken = tokens[pos]
-        last_end = st.span.end
-        if is_matching_open(st.token, kind) {
-            nesting += 1u64
-        } else if is_matching_close(st.token, kind) {
-            nesting -= 1u64
-        }
-        pos += 1u64
-    }
-    last_end
-}
-
-/// §5.4.7 Consume a simple block `{ ... }`, `[ ... ]`, or `( ... )`.
-priv fn consume_simple_block_tokens(
-    tokens: [SpannedToken],
-    mut pos: u64,
-    kind: BlockKind,
-    depth: u64,
-    max_depth: u64,
-    mut warnings: Vec<CssWarning>,
-) -> SimpleBlock {
-    let open_span: Span = tokens[pos].span
-    pos += 1u64
-    if depth >= max_depth {
-        warnings.push(CssWarning.new(
-            .MaxDepthExceeded,
-            open_span,
-            "maximum CSS nesting depth (${max_depth}) exceeded",
-        ))
-        let end_off: u64 = skip_balanced_tokens(tokens, mut pos, kind)
-        return SimpleBlock { kind, value: [], span: Span.new(open_span.start, end_off) }
-    }
-    let value: Vec<ComponentValue> = []
-    let end_off: u64 = open_span.end
-    loop {
-        if pos >= tokens.len() {
-            warnings.push(CssWarning.new(
-                .UnclosedBlock,
-                open_span,
-                "unclosed CSS block at EOF",
-            ))
-            break
-        }
-        if is_matching_close(tokens[pos].token, kind) {
-            end_off = tokens[pos].span.end
-            pos += 1u64
-            break
-        }
-        if consume_component_value_tokens(tokens, mut pos, depth + 1u64, max_depth, mut warnings) is .Some(cv) {
-            end_off = cv.span().end
-            value.push(move cv)
-        } else {
-            break
-        }
-    }
-    SimpleBlock { kind, value, span: Span.new(open_span.start, end_off) }
-}
-
-/// §5.4.8 Consume a function block `name( ... )`.
-priv fn consume_function_tokens(
-    tokens: [SpannedToken],
-    mut pos: u64,
-    move name: str,
-    depth: u64,
-    max_depth: u64,
-    mut warnings: Vec<CssWarning>,
-) -> FunctionBlock {
-    let open_span: Span = tokens[pos].span
-    pos += 1u64
-    if depth >= max_depth {
-        warnings.push(CssWarning.new(
-            .MaxDepthExceeded,
-            open_span,
-            "maximum CSS nesting depth (${max_depth}) exceeded",
-        ))
-        let end_off: u64 = skip_balanced_tokens(tokens, mut pos, .Paren)
-        return FunctionBlock { name, value: [], span: Span.new(open_span.start, end_off) }
-    }
-    let value: Vec<ComponentValue> = []
-    let end_off: u64 = open_span.end
-    loop {
-        if pos >= tokens.len() {
-            warnings.push(CssWarning.new(
-                .UnclosedBlock,
-                open_span,
-                "unclosed CSS function at EOF",
-            ))
-            break
-        }
-        if tokens[pos].token is .RightParen {
-            end_off = tokens[pos].span.end
-            pos += 1u64
-            break
-        }
-        if consume_component_value_tokens(tokens, mut pos, depth + 1u64, max_depth, mut warnings) is .Some(cv) {
-            end_off = cv.span().end
-            value.push(move cv)
-        } else {
-            break
-        }
-    }
-    FunctionBlock { name, value, span: Span.new(open_span.start, end_off) }
-}
-
-/// §5.4.6 Consume a single component value from a token slice.
-priv fn consume_component_value_tokens(
-    tokens: [SpannedToken],
-    mut pos: u64,
-    depth: u64,
-    max_depth: u64,
-    mut warnings: Vec<CssWarning>,
-) -> Option<ComponentValue> {
-    if pos >= tokens.len() {
-        return .None
-    }
-    match tokens[pos].token {
-        .LeftCurly => .Some(.SimpleBlock(consume_simple_block_tokens(tokens, mut pos, .Curly, depth, max_depth, mut warnings))),
-        .LeftSquare => .Some(.SimpleBlock(consume_simple_block_tokens(tokens, mut pos, .Square, depth, max_depth, mut warnings))),
-        .LeftParen => .Some(.SimpleBlock(consume_simple_block_tokens(tokens, mut pos, .Paren, depth, max_depth, mut warnings))),
-        .Function(fn_name) => {
-            let owned_name: str = fn_name.clone()
-            .Some(.Function(consume_function_tokens(tokens, mut pos, move owned_name, depth, max_depth, mut warnings)))
-        },
-        _ => {
-            let tok_copy: SpannedToken = tokens[pos].clone()
-            pos += 1u64
-            .Some(.Token(move tok_copy))
-        },
-    }
+priv fn clone_cv_single(cv: ComponentValue) -> Vec<ComponentValue> {
+    let out: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(1u64)
+    push_cloned_cv(mut out, cv)
+    out
 }
 
 /// Trim leading and trailing `<whitespace-token>` component values.
+@overflow(wrap)
 priv fn trim_component_values(values: [ComponentValue]) -> Vec<ComponentValue> {
     let start: u64 = 0u64
     let end: u64 = values.len()
@@ -173,14 +122,24 @@ priv fn trim_component_values(values: [ComponentValue]) -> Vec<ComponentValue> {
     while end > start && values[end - 1u64].is_whitespace() {
         end -= 1u64
     }
-    let out: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(end - start)
-    for i in start..end {
-        out.push(values[i].clone())
+    clone_cv_range(values, start, end)
+}
+
+/// Drop trailing `<whitespace-token>` component values from `vals` in place (zero extra allocation).
+@inline(always)
+@overflow(wrap)
+priv fn pop_trailing_whitespace(mut vals: Vec<ComponentValue>) {
+    let end: u64 = vals.len()
+    while end > 0u64 && vals[end - 1u64].is_whitespace() {
+        end -= 1u64
     }
-    out
+    if end < vals.len() {
+        vals.truncate(end)
+    }
 }
 
 /// Compute the bounding `Span` of a slice of component values, falling back to `fallback`.
+@inline(always)
 priv fn span_of_values(values: [ComponentValue], fallback: Span) -> Span {
     if values.len() == 0u64 {
         return fallback
@@ -206,123 +165,915 @@ priv enum AtRuleBodyKind {
     Generic,
 }
 
-priv fn classify_at_rule(name: str) -> AtRuleBodyKind {
-    if std.text.eq_ignore_ascii_case(name, "media")
-        || std.text.eq_ignore_ascii_case(name, "supports")
-        || std.text.eq_ignore_ascii_case(name, "layer")
-        || std.text.eq_ignore_ascii_case(name, "container")
-        || std.text.eq_ignore_ascii_case(name, "scope")
-        || std.text.eq_ignore_ascii_case(name, "starting-style")
-        || std.text.eq_ignore_ascii_case(name, "document") {
-        .ConditionalGroup
-    } else if std.text.eq_ignore_ascii_case(name, "keyframes")
-        || std.text.eq_ignore_ascii_case(name, "-webkit-keyframes")
-        || std.text.eq_ignore_ascii_case(name, "-moz-keyframes") {
-        .Keyframes
-    } else if std.text.eq_ignore_ascii_case(name, "font-face")
-        || std.text.eq_ignore_ascii_case(name, "property")
-        || std.text.eq_ignore_ascii_case(name, "counter-style")
-        || std.text.eq_ignore_ascii_case(name, "font-palette-values")
-        || std.text.eq_ignore_ascii_case(name, "position-try")
-        || std.text.eq_ignore_ascii_case(name, "view-transition")
-        || std.text.eq_ignore_ascii_case(name, "top-left-corner")
-        || std.text.eq_ignore_ascii_case(name, "top-left")
-        || std.text.eq_ignore_ascii_case(name, "top-center")
-        || std.text.eq_ignore_ascii_case(name, "top-right")
-        || std.text.eq_ignore_ascii_case(name, "top-right-corner")
-        || std.text.eq_ignore_ascii_case(name, "bottom-left-corner")
-        || std.text.eq_ignore_ascii_case(name, "bottom-left")
-        || std.text.eq_ignore_ascii_case(name, "bottom-center")
-        || std.text.eq_ignore_ascii_case(name, "bottom-right")
-        || std.text.eq_ignore_ascii_case(name, "bottom-right-corner")
-        || std.text.eq_ignore_ascii_case(name, "left-top")
-        || std.text.eq_ignore_ascii_case(name, "left-middle")
-        || std.text.eq_ignore_ascii_case(name, "left-bottom")
-        || std.text.eq_ignore_ascii_case(name, "right-top")
-        || std.text.eq_ignore_ascii_case(name, "right-middle")
-        || std.text.eq_ignore_ascii_case(name, "right-bottom") {
-        .DeclarationsOnly
-    } else if std.text.eq_ignore_ascii_case(name, "page") {
-        .MixedPage
-    } else {
-        .Generic
+/// Cold fallback for uncommon CSS at-rules (margin boxes, prefixed keyframes, `@counter-style`, etc.).
+@cold
+priv fn classify_at_rule_rare(name: str) -> AtRuleBodyKind {
+    match name.len() {
+        8u64 => {
+            if std.text.eq_ignore_ascii_case(name, "document") {
+                .ConditionalGroup
+            } else if std.text.eq_ignore_ascii_case(name, "property")
+                || std.text.eq_ignore_ascii_case(name, "top-left")
+                || std.text.eq_ignore_ascii_case(name, "left-top")
+            {
+                .DeclarationsOnly
+            } else {
+                .Generic
+            }
+        },
+        9u64 => {
+            if std.text.eq_ignore_ascii_case(name, "top-right")
+                || std.text.eq_ignore_ascii_case(name, "right-top")
+            {
+                .DeclarationsOnly
+            } else if std.text.eq_ignore_ascii_case(name, "container") {
+                .ConditionalGroup
+            } else if std.text.eq_ignore_ascii_case(name, "keyframes") {
+                .Keyframes
+            } else {
+                .Generic
+            }
+        },
+        10u64 => {
+            if std.text.eq_ignore_ascii_case(name, "top-center") { .DeclarationsOnly } else { .Generic }
+        },
+        11u64 => {
+            if std.text.eq_ignore_ascii_case(name, "bottom-left")
+                || std.text.eq_ignore_ascii_case(name, "left-middle")
+                || std.text.eq_ignore_ascii_case(name, "left-bottom")
+            {
+                .DeclarationsOnly
+            } else {
+                .Generic
+            }
+        },
+        12u64 => {
+            if std.text.eq_ignore_ascii_case(name, "position-try")
+                || std.text.eq_ignore_ascii_case(name, "bottom-right")
+                || std.text.eq_ignore_ascii_case(name, "right-middle")
+                || std.text.eq_ignore_ascii_case(name, "right-bottom")
+            {
+                .DeclarationsOnly
+            } else {
+                .Generic
+            }
+        },
+        13u64 => {
+            if std.text.eq_ignore_ascii_case(name, "counter-style")
+                || std.text.eq_ignore_ascii_case(name, "bottom-center")
+            {
+                .DeclarationsOnly
+            } else {
+                .Generic
+            }
+        },
+        14u64 => {
+            if std.text.eq_ignore_ascii_case(name, "starting-style") {
+                .ConditionalGroup
+            } else if std.text.eq_ignore_ascii_case(name, "-moz-keyframes") {
+                .Keyframes
+            } else {
+                .Generic
+            }
+        },
+        15u64 => {
+            if std.text.eq_ignore_ascii_case(name, "view-transition")
+                || std.text.eq_ignore_ascii_case(name, "top-left-corner")
+            {
+                .DeclarationsOnly
+            } else {
+                .Generic
+            }
+        },
+        16u64 => {
+            if std.text.eq_ignore_ascii_case(name, "top-right-corner") { .DeclarationsOnly } else { .Generic }
+        },
+        17u64 => {
+            if std.text.eq_ignore_ascii_case(name, "-webkit-keyframes") { .Keyframes } else { .Generic }
+        },
+        18u64 => {
+            if std.text.eq_ignore_ascii_case(name, "bottom-left-corner") { .DeclarationsOnly } else { .Generic }
+        },
+        19u64 => {
+            if std.text.eq_ignore_ascii_case(name, "font-palette-values")
+                || std.text.eq_ignore_ascii_case(name, "bottom-right-corner")
+            {
+                .DeclarationsOnly
+            } else {
+                .Generic
+            }
+        },
+        _ => .Generic,
     }
 }
 
-// --- Declaration Extraction (§5.4.5) ---
-
-/// Extract trailing `!important` (case-insensitive) from `vals`, returning `(cleaned_value, important)`.
-priv fn extract_important(raw_vals: [ComponentValue], is_custom_prop: bool) -> (Vec<ComponentValue>, bool) {
-    let end: u64 = raw_vals.len()
-    // Locate last non-whitespace value.
-    let i_imp: u64 = end
-    while i_imp > 0u64 && raw_vals[i_imp - 1u64].is_whitespace() {
-        i_imp -= 1u64
+/// Fast byte-switched at-rule classifier keeping hot `@media`/`@layer`/`@supports`/`@font-face`/`@page` tiny in L1i.
+@inline
+priv fn classify_at_rule(name: str) -> AtRuleBodyKind {
+    let bs: [u8] = name
+    let n: u64 = bs.len()
+    if n == 5u64 {
+        let c0: u8 = bs[0u64] | 32u8
+        if c0 == 'm' && (bs[1u64] | 32u8) == 'e' && (bs[2u64] | 32u8) == 'd' && (bs[3u64] | 32u8) == 'i' && (bs[4u64] | 32u8) == 'a' {
+            return .ConditionalGroup
+        }
+        if c0 == 'l' && (bs[1u64] | 32u8) == 'a' && (bs[2u64] | 32u8) == 'y' && (bs[3u64] | 32u8) == 'e' && (bs[4u64] | 32u8) == 'r' {
+            return .ConditionalGroup
+        }
+        if c0 == 's' && (bs[1u64] | 32u8) == 'c' && (bs[2u64] | 32u8) == 'o' && (bs[3u64] | 32u8) == 'p' && (bs[4u64] | 32u8) == 'e' {
+            return .ConditionalGroup
+        }
+        return .Generic
     }
-    let important: bool = false
-    let cut_end: u64 = end
-    if i_imp > 0u64 {
-        let is_imp_ident: bool = match raw_vals[i_imp - 1u64] {
+    if n == 8u64 {
+        if (bs[0u64] | 32u8) == 's'
+            && (bs[1u64] | 32u8) == 'u'
+            && (bs[2u64] | 32u8) == 'p'
+            && (bs[3u64] | 32u8) == 'p'
+            && (bs[4u64] | 32u8) == 'o'
+            && (bs[5u64] | 32u8) == 'r'
+            && (bs[6u64] | 32u8) == 't'
+            && (bs[7u64] | 32u8) == 's'
+        {
+            return .ConditionalGroup
+        }
+        return classify_at_rule_rare(name)
+    }
+    if n == 9u64 {
+        if (bs[0u64] | 32u8) == 'f'
+            && (bs[1u64] | 32u8) == 'o'
+            && (bs[2u64] | 32u8) == 'n'
+            && (bs[3u64] | 32u8) == 't'
+            && bs[4u64] == '-'
+            && (bs[5u64] | 32u8) == 'f'
+            && (bs[6u64] | 32u8) == 'a'
+            && (bs[7u64] | 32u8) == 'c'
+            && (bs[8u64] | 32u8) == 'e'
+        {
+            return .DeclarationsOnly
+        }
+        return classify_at_rule_rare(name)
+    }
+    if n == 4u64 {
+        if (bs[0u64] | 32u8) == 'p' && (bs[1u64] | 32u8) == 'a' && (bs[2u64] | 32u8) == 'g' && (bs[3u64] | 32u8) == 'e' {
+            return .MixedPage
+        }
+        return .Generic
+    }
+    if n == 6u64 || n == 7u64 {
+        return .Generic
+    }
+    classify_at_rule_rare(name)
+}
+
+// --- Direct Single-Pass Streaming Block, Function & Prelude Engine ---
+
+/// Linearly skip over-deep nested bytes until the matching closing delimiter of `kind` or EOF,
+/// respecting comments, quoted strings, and backslash escapes so delimiters inside strings/comments never mismatch.
+@cold
+@overflow(wrap)
+priv fn skip_balanced_stream(bytes: [u8], mut pos: u64, kind: BlockKind, mut warnings: Vec<CssWarning>) -> u64 {
+    let n: u64 = bytes.len()
+    let open_b: u8 = kind.open_byte()
+    let close_b: u8 = kind.close_byte()
+    let nesting: u64 = 1u64
+    let last_end: u64 = pos
+    while pos < n && nesting > 0u64 {
+        let b: u8 = bytes[pos]
+        if b == '/' && pos + 1u64 < n && bytes[pos + 1u64] == '*' {
+            skip_comments_parser(bytes, mut pos, mut warnings)
+            last_end = pos
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q: u8 = b
+            pos += 1u64
+            while pos < n {
+                let sb: u8 = bytes[pos]
+                if sb == q {
+                    pos += 1u64
+                    break
+                }
+                if sb == '\\' && pos + 1u64 < n {
+                    pos += 2u64
+                    continue
+                }
+                if sb == 0x0Au8 || sb == 0x0Du8 || sb == 0x0Cu8 {
+                    break
+                }
+                pos += 1u64
+            }
+            last_end = pos
+            continue
+        }
+        if b == '\\' && pos + 1u64 < n {
+            pos += 2u64
+            last_end = pos
+            continue
+        }
+        if b == open_b {
+            nesting += 1u64
+        } else if b == close_b {
+            nesting -= 1u64
+        }
+        pos += 1u64
+        last_end = pos
+    }
+    last_end
+}
+
+/// §5.4.7 Stream a simple block `{ ... }`, `[ ... ]`, or `( ... )` directly from `src`.
+@overflow(wrap)
+priv fn consume_simple_block_stream(
+    src: view str,
+    mut pos: u64,
+    kind: BlockKind,
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> SimpleBlock {
+    let open_start: u64 = pos
+    pos += 1u64
+    let open_span: Span = Span { start: open_start, end: pos }
+    if depth >= max_depth {
+        warnings.push(CssWarning.new(
+            .MaxDepthExceeded,
+            open_span,
+            "maximum CSS nesting depth (${max_depth}) exceeded",
+        ))
+        let bytes: [u8] = src
+        let end_off: u64 = skip_balanced_stream(bytes, mut pos, kind, mut warnings)
+        return SimpleBlock { kind, value: [], span: Span { start: open_start, end: end_off } }
+    }
+    let (init_cap, stop_mode): (u64, u8) = match kind {
+        .Curly => (if depth == 0u64 { 60u64 } else { 44u64 }, STOP_RCURLY),
+        .Square => (4u64, STOP_RSQUARE),
+        .Paren => (4u64, STOP_RPAREN),
+    }
+    let value: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(init_cap)
+    let closed: bool = stream_cv_loop(src, mut pos, depth + 1u64, max_depth, stop_mode, mut value, mut warnings)
+    let end_off: u64 = if closed {
+        pos
+    } else {
+        warnings.push(CssWarning.new(.UnclosedBlock, open_span, "unclosed CSS block at EOF"))
+        if value.len() > 0u64 { value[value.len() - 1u64].span().end } else { open_span.end }
+    }
+    SimpleBlock { kind, value, span: Span { start: open_start, end: end_off } }
+}
+
+/// §5.4.8 Stream a function block `name( ... )` directly from `src` (assumes `name(` already consumed).
+@overflow(wrap)
+priv fn consume_function_stream(
+    src: view str,
+    mut pos: u64,
+    open_start: u64,
+    move name: str,
+    depth: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> FunctionBlock {
+    let open_span: Span = Span { start: open_start, end: pos }
+    if depth >= max_depth {
+        warnings.push(CssWarning.new(
+            .MaxDepthExceeded,
+            open_span,
+            "maximum CSS nesting depth (${max_depth}) exceeded",
+        ))
+        let bytes: [u8] = src
+        let end_off: u64 = skip_balanced_stream(bytes, mut pos, .Paren, mut warnings)
+        return FunctionBlock { name, value: [], span: Span { start: open_start, end: end_off } }
+    }
+    let value: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(12u64)
+    let closed: bool = stream_cv_loop(src, mut pos, depth + 1u64, max_depth, STOP_RPAREN, mut value, mut warnings)
+    let end_off: u64 = if closed {
+        pos
+    } else {
+        warnings.push(CssWarning.new(.UnclosedBlock, open_span, "unclosed CSS function at EOF"))
+        if value.len() > 0u64 { value[value.len() - 1u64].span().end } else { open_span.end }
+    }
+    FunctionBlock { name, value, span: Span { start: open_start, end: end_off } }
+}
+
+/// Cold general ident-like ComponentValue handler (used for escaped, NUL, or non-ASCII idents).
+@cold
+@overflow(wrap)
+priv fn push_ident_like_cv_general(
+    src: view str,
+    mut pos: u64,
+    tok_start: u64,
+    depth: u64,
+    max_depth: u64,
+    mut out: Vec<ComponentValue>,
+    mut warnings: Vec<CssWarning>,
+) {
+    let bytes: [u8] = src
+    let start: u64 = pos
+    let name: str = consume_ident_fast(src, mut pos, mut warnings)
+    if pos < bytes.len() && bytes[pos] == '(' {
+        let ident_end: u64 = pos
+        pos += 1u64
+        if (ident_end - start == 3u64 && is_url_ident_bytes(bytes, start, ident_end))
+            || (name.len() == 3u64 && std.text.eq_ignore_ascii_case(name, "url"))
+        {
+            let url_tok: CssToken = consume_url_or_fn_after_lparen(src, mut pos, move name, tok_start, mut warnings)
+            match move url_tok {
+                .Function(fn_name) => {
+                    out.push(.Function(consume_function_stream(
+                        src, mut pos, tok_start, move fn_name, depth, max_depth, mut warnings,
+                    )))
+                },
+                other => {
+                    out.push(.Token(SpannedToken { token: move other, span: Span { start: tok_start, end: pos } }))
+                },
+            }
+            return
+        }
+        out.push(.Function(consume_function_stream(
+            src, mut pos, tok_start, move name, depth, max_depth, mut warnings,
+        )))
+        return
+    }
+    out.push(.Token(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: pos } }))
+}
+
+/// Unified inlined streaming loop pushing `ComponentValue`s directly into `out` until `stop_mode` triggers or EOF.
+/// Operates on a single `src: view str` buffer (unified pointer/len for zero alias split) with local cursor `cur`,
+/// inlined decimals, negative numbers, and dashed idents (`--*`, `-webkit-*`).
+/// Returns `true` if a closing delimiter (`}`/`]`/`)`) or `{` (for prelude modes) was reached; `false` on EOF/`;`/`}`.
+@overflow(wrap)
+priv fn stream_cv_loop(
+    src: view str,
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+    stop_mode: u8,
+    mut out: Vec<ComponentValue>,
+    mut warnings: Vec<CssWarning>,
+) -> bool {
+    let bytes: [u8] = src
+    let cur: u64 = pos
+    let n: u64 = bytes.len()
+    while cur < n {
+        let tok_start: u64 = cur
+        let b: u8 = bytes[cur]
+        match TOK_BYTE_CLASS[b.to_u64()] {
+            1u8 => {
+                cur += 1u64
+                while cur < n && TOK_BYTE_CLASS[bytes[cur].to_u64()] == 1u8 {
+                    cur += 1u64
+                }
+                if stop_mode < 4u8 || out.len() > 0u64 {
+                    out.push(.Token(SpannedToken { token: .Whitespace, span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            2u8 => {
+                cur += 1u64
+                while cur < n && IDENT_BYTE_LUT[bytes[cur].to_u64()] == 1u8 {
+                    cur += 1u64
+                }
+                if cur < n {
+                    let sb: u8 = bytes[cur]
+                    if sb == '(' {
+                        let ident_end: u64 = cur
+                        let name: str = slice_str(src, tok_start, ident_end)
+                        cur += 1u64
+                        pos = cur
+                        if ident_end - tok_start == 3u64 && is_url_ident_bytes(bytes, tok_start, ident_end) {
+                            let url_tok: CssToken = consume_url_or_fn_after_lparen(src, mut pos, move name, tok_start, mut warnings)
+                            match move url_tok {
+                                .Function(fn_name) => {
+                                    out.push(.Function(consume_function_stream(
+                                        src, mut pos, tok_start, move fn_name, depth, max_depth, mut warnings,
+                                    )))
+                                },
+                                other => {
+                                    out.push(.Token(SpannedToken { token: move other, span: Span { start: tok_start, end: pos } }))
+                                },
+                            }
+                        } else {
+                            out.push(.Function(consume_function_stream(
+                                src, mut pos, tok_start, move name, depth, max_depth, mut warnings,
+                            )))
+                        }
+                        cur = pos
+                    } else if is_slow_ident_stop(sb) {
+                        pos = tok_start
+                        push_ident_like_cv_general(src, mut pos, tok_start, depth, max_depth, mut out, mut warnings)
+                        cur = pos
+                    } else {
+                        let name: str = slice_str(src, tok_start, cur)
+                        out.push(.Token(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: cur } }))
+                    }
+                } else {
+                    let name: str = slice_str(src, tok_start, cur)
+                    out.push(.Token(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            3u8 => {
+                let acc: u64 = (b - 48u8).to_u64()
+                cur += 1u64
+                let digs: u64 = 1u64
+                while cur < n {
+                    let d: u8 = bytes[cur] - 48u8
+                    if d < 10u8 {
+                        acc = acc * 10u64 + d.to_u64()
+                        digs += 1u64
+                        cur += 1u64
+                    } else {
+                        break
+                    }
+                }
+                let is_int: bool = true
+                let frac_digs: u64 = 0u64
+                if cur + 1u64 < n && bytes[cur] == '.' && (bytes[cur + 1u64] - 48u8) < 10u8 {
+                    is_int = false
+                    cur += 1u64
+                    while cur < n {
+                        let d: u8 = bytes[cur] - 48u8
+                        if d < 10u8 {
+                            acc = acc * 10u64 + d.to_u64()
+                            digs += 1u64
+                            frac_digs += 1u64
+                            cur += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if digs > 15u64 || frac_digs > 10u64 || (cur < n && (bytes[cur] == 'e' || bytes[cur] == 'E')) {
+                    pos = tok_start
+                    push_numeric_cv_fast(src, mut pos, mut out, mut warnings)
+                    cur = pos
+                } else {
+                    let raw: str = slice_str(src, tok_start, cur)
+                    let value: f64 = if is_int { acc.to_f64() } else { acc.to_f64() / POW10_F64[frac_digs] }
+                    if cur < n {
+                        let ub: u8 = bytes[cur]
+                        if ub == '%' {
+                            cur += 1u64
+                            out.push(.Token(SpannedToken { token: .Percentage { value, raw }, span: Span { start: tok_start, end: cur } }))
+                        } else {
+                            let uc: u8 = TOK_BYTE_CLASS[ub.to_u64()]
+                            if uc == 2u8 {
+                                let u_start: u64 = cur
+                                cur += 1u64
+                                while cur < n && IDENT_BYTE_LUT[bytes[cur].to_u64()] == 1u8 {
+                                    cur += 1u64
+                                }
+                                let unit: str = if cur < n && is_slow_ident_stop(bytes[cur]) {
+                                    pos = u_start
+                                    let u: str = consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+                                    cur = pos
+                                    u
+                                } else {
+                                    slice_str(src, u_start, cur)
+                                }
+                                out.push(.Token(SpannedToken { token: .Dimension { value, is_int, unit, raw }, span: Span { start: tok_start, end: cur } }))
+                            } else if uc == 16u8 || uc == 21u8 || uc == 22u8 {
+                                pos = tok_start
+                                push_numeric_cv_fast(src, mut pos, mut out, mut warnings)
+                                cur = pos
+                            } else {
+                                out.push(.Token(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: tok_start, end: cur } }))
+                            }
+                        }
+                    } else {
+                        out.push(.Token(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: tok_start, end: cur } }))
+                    }
+                }
+            },
+            4u8 => {
+                cur += 1u64
+                out.push(.Token(SpannedToken { token: .Colon, span: Span { start: tok_start, end: cur } }))
+            },
+            5u8 => {
+                if stop_mode == STOP_AT_PRELUDE {
+                    pos = cur
+                    return false
+                }
+                cur += 1u64
+                out.push(.Token(SpannedToken { token: .Semicolon, span: Span { start: tok_start, end: cur } }))
+            },
+            6u8 => {
+                cur += 1u64
+                out.push(.Token(SpannedToken { token: .Comma, span: Span { start: tok_start, end: cur } }))
+            },
+            7u8 => {
+                pos = cur
+                out.push(.SimpleBlock(consume_simple_block_stream(src, mut pos, .Paren, depth, max_depth, mut warnings)))
+                cur = pos
+            },
+            8u8 => {
+                cur += 1u64
+                if stop_mode == STOP_RPAREN {
+                    pos = cur
+                    return true
+                }
+                out.push(.Token(SpannedToken { token: .RightParen, span: Span { start: tok_start, end: cur } }))
+            },
+            9u8 => {
+                pos = cur
+                out.push(.SimpleBlock(consume_simple_block_stream(src, mut pos, .Square, depth, max_depth, mut warnings)))
+                cur = pos
+            },
+            10u8 => {
+                cur += 1u64
+                if stop_mode == STOP_RSQUARE {
+                    pos = cur
+                    return true
+                }
+                out.push(.Token(SpannedToken { token: .RightSquare, span: Span { start: tok_start, end: cur } }))
+            },
+            11u8 => {
+                if stop_mode == STOP_AT_PRELUDE || stop_mode == STOP_QUAL_PRELUDE {
+                    pos = cur
+                    return true
+                }
+                pos = cur
+                out.push(.SimpleBlock(consume_simple_block_stream(src, mut pos, .Curly, depth, max_depth, mut warnings)))
+                cur = pos
+            },
+            12u8 => {
+                if stop_mode == STOP_RCURLY {
+                    pos = cur + 1u64
+                    return true
+                }
+                if stop_mode == STOP_QUAL_PRELUDE {
+                    warnings.push(CssWarning.new(
+                        .UnexpectedClosingToken,
+                        Span { start: cur, end: cur + 1u64 },
+                        "unexpected '}' inside rule prelude",
+                    ))
+                    pos = cur + 1u64
+                    return false
+                }
+                cur += 1u64
+                out.push(.Token(SpannedToken { token: .RightCurly, span: Span { start: tok_start, end: cur } }))
+            },
+            13u8 => {
+                pos = cur + 1u64
+                let tok: CssToken = consume_string_fast(src, mut pos, b, tok_start, mut warnings)
+                cur = pos
+                out.push(.Token(SpannedToken { token: move tok, span: Span { start: tok_start, end: cur } }))
+            },
+            14u8 => {
+                cur += 1u64
+                if cur < n {
+                    let nb: u8 = bytes[cur]
+                    let nk: u8 = IDENT_BYTE_LUT[nb.to_u64()]
+                    if nk == 1u8 {
+                        let is_id: bool = TOK_BYTE_CLASS[nb.to_u64()] == 2u8
+                            || (nb == '-' && starts_ident_at(bytes, cur))
+                        let h_start: u64 = cur
+                        cur += 1u64
+                        while cur < n && IDENT_BYTE_LUT[bytes[cur].to_u64()] == 1u8 {
+                            cur += 1u64
+                        }
+                        let value: str = if cur < n && is_slow_ident_stop(bytes[cur]) {
+                            pos = h_start
+                            let v: str = consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+                            cur = pos
+                            v
+                        } else {
+                            slice_str(src, h_start, cur)
+                        }
+                        out.push(.Token(SpannedToken { token: .Hash { value, is_id }, span: Span { start: tok_start, end: cur } }))
+                    } else if nk == 2u8 {
+                        let n1: DecodedCp = decode_preprocessed(bytes, cur)
+                        let n2: DecodedCp = decode_preprocessed(bytes, n1.next_pos)
+                        let n3: DecodedCp = decode_preprocessed(bytes, n2.next_pos)
+                        if is_ident_cp(n1.cp) || is_valid_escape_pair(n1.cp, n2.cp) {
+                            let is_id: bool = starts_ident_3(n1.cp, n2.cp, n3.cp)
+                            pos = cur
+                            let value: str = consume_ident_fast(src, mut pos, mut warnings)
+                            cur = pos
+                            out.push(.Token(SpannedToken { token: .Hash { value, is_id }, span: Span { start: tok_start, end: cur } }))
+                        } else {
+                            out.push(.Token(SpannedToken { token: .Delim(0x23u32), span: Span { start: tok_start, end: cur } }))
+                        }
+                    } else {
+                        out.push(.Token(SpannedToken { token: .Delim(0x23u32), span: Span { start: tok_start, end: cur } }))
+                    }
+                } else {
+                    out.push(.Token(SpannedToken { token: .Delim(0x23u32), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            15u8 => {
+                cur += 1u64
+                if starts_ident_at(bytes, cur) {
+                    pos = cur
+                    let name: str = consume_ident_fast(src, mut pos, mut warnings)
+                    cur = pos
+                    out.push(.Token(SpannedToken { token: .AtKeyword(name), span: Span { start: tok_start, end: cur } }))
+                } else {
+                    out.push(.Token(SpannedToken { token: .Delim(0x40u32), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            16u8 => {
+                if cur + 1u64 < n {
+                    let b1: u8 = bytes[cur + 1u64]
+                    if (b1 - 48u8) < 10u8 {
+                        let acc: u64 = (b1 - 48u8).to_u64()
+                        cur += 2u64
+                        let digs: u64 = 1u64
+                        while cur < n {
+                            let d: u8 = bytes[cur] - 48u8
+                            if d < 10u8 {
+                                acc = acc * 10u64 + d.to_u64()
+                                digs += 1u64
+                                cur += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        let is_int: bool = true
+                        let frac_digs: u64 = 0u64
+                        if cur + 1u64 < n && bytes[cur] == '.' && (bytes[cur + 1u64] - 48u8) < 10u8 {
+                            is_int = false
+                            cur += 1u64
+                            while cur < n {
+                                let d: u8 = bytes[cur] - 48u8
+                                if d < 10u8 {
+                                    acc = acc * 10u64 + d.to_u64()
+                                    digs += 1u64
+                                    frac_digs += 1u64
+                                    cur += 1u64
+                                } else {
+                                    break
+                                }
+                            }
+                        }
+                        if digs > 15u64 || frac_digs > 10u64 || (cur < n && (bytes[cur] == 'e' || bytes[cur] == 'E')) {
+                            pos = tok_start
+                            push_numeric_cv_fast(src, mut pos, mut out, mut warnings)
+                            cur = pos
+                        } else {
+                            let raw: str = slice_str(src, tok_start, cur)
+                            let abs_v: f64 = if is_int { acc.to_f64() } else { acc.to_f64() / POW10_F64[frac_digs] }
+                            let value: f64 = -abs_v
+                            if cur < n {
+                                let ub: u8 = bytes[cur]
+                                if ub == '%' {
+                                    cur += 1u64
+                                    out.push(.Token(SpannedToken { token: .Percentage { value, raw }, span: Span { start: tok_start, end: cur } }))
+                                } else {
+                                    let uc: u8 = TOK_BYTE_CLASS[ub.to_u64()]
+                                    if uc == 2u8 {
+                                        let u_start: u64 = cur
+                                        cur += 1u64
+                                        while cur < n && IDENT_BYTE_LUT[bytes[cur].to_u64()] == 1u8 {
+                                            cur += 1u64
+                                        }
+                                        let unit: str = if cur < n && is_slow_ident_stop(bytes[cur]) {
+                                            pos = u_start
+                                            let u: str = consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+                                            cur = pos
+                                            u
+                                        } else {
+                                            slice_str(src, u_start, cur)
+                                        }
+                                        out.push(.Token(SpannedToken { token: .Dimension { value, is_int, unit, raw }, span: Span { start: tok_start, end: cur } }))
+                                    } else if uc == 16u8 || uc == 21u8 || uc == 22u8 {
+                                        pos = tok_start
+                                        push_numeric_cv_fast(src, mut pos, mut out, mut warnings)
+                                        cur = pos
+                                    } else {
+                                        out.push(.Token(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: tok_start, end: cur } }))
+                                    }
+                                }
+                            } else {
+                                out.push(.Token(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: tok_start, end: cur } }))
+                            }
+                        }
+                    } else if b1 == '-' && cur + 2u64 < n && bytes[cur + 2u64] == '>' {
+                        cur += 3u64
+                        out.push(.Token(SpannedToken { token: .Cdc, span: Span { start: tok_start, end: cur } }))
+                    } else if b1 == '-' || TOK_BYTE_CLASS[b1.to_u64()] == 2u8 {
+                        cur += 2u64
+                        while cur < n && IDENT_BYTE_LUT[bytes[cur].to_u64()] == 1u8 {
+                            cur += 1u64
+                        }
+                        if cur < n {
+                            let sb: u8 = bytes[cur]
+                            if sb == '(' {
+                                let name: str = slice_str(src, tok_start, cur)
+                                cur += 1u64
+                                pos = cur
+                                out.push(.Function(consume_function_stream(
+                                    src, mut pos, tok_start, move name, depth, max_depth, mut warnings,
+                                )))
+                                cur = pos
+                            } else if is_slow_ident_stop(sb) {
+                                pos = tok_start
+                                push_ident_like_cv_general(src, mut pos, tok_start, depth, max_depth, mut out, mut warnings)
+                                cur = pos
+                            } else {
+                                let name: str = slice_str(src, tok_start, cur)
+                                out.push(.Token(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: cur } }))
+                            }
+                        } else {
+                            let name: str = slice_str(src, tok_start, cur)
+                            out.push(.Token(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: cur } }))
+                        }
+                    } else if b1 == '.' && cur + 2u64 < n && (bytes[cur + 2u64] - 48u8) < 10u8 {
+                        pos = cur
+                        push_numeric_cv_fast(src, mut pos, mut out, mut warnings)
+                        cur = pos
+                    } else if starts_ident_at(bytes, cur) {
+                        pos = cur
+                        push_ident_like_cv_general(src, mut pos, tok_start, depth, max_depth, mut out, mut warnings)
+                        cur = pos
+                    } else {
+                        cur += 1u64
+                        out.push(.Token(SpannedToken { token: .Delim(0x2Du32), span: Span { start: tok_start, end: cur } }))
+                    }
+                } else {
+                    cur += 1u64
+                    out.push(.Token(SpannedToken { token: .Delim(0x2Du32), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            17u8 => {
+                if cur + 1u64 < n
+                    && ((bytes[cur + 1u64] - 48u8) < 10u8
+                        || (bytes[cur + 1u64] == '.' && cur + 2u64 < n && (bytes[cur + 2u64] - 48u8) < 10u8))
+                {
+                    pos = cur
+                    push_numeric_cv_fast(src, mut pos, mut out, mut warnings)
+                    cur = pos
+                } else {
+                    cur += 1u64
+                    out.push(.Token(SpannedToken { token: .Delim(0x2Bu32), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            18u8 => {
+                if cur + 1u64 < n && (bytes[cur + 1u64] - 48u8) < 10u8 {
+                    pos = cur
+                    push_numeric_cv_fast(src, mut pos, mut out, mut warnings)
+                    cur = pos
+                } else {
+                    cur += 1u64
+                    out.push(.Token(SpannedToken { token: .Delim(0x2Eu32), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            19u8 => {
+                if cur + 1u64 < n && bytes[cur + 1u64] == '*' {
+                    pos = cur
+                    skip_comments_parser(bytes, mut pos, mut warnings)
+                    cur = pos
+                } else {
+                    cur += 1u64
+                    out.push(.Token(SpannedToken { token: .Delim(0x2Fu32), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            20u8 => {
+                if n >= 4u64 && cur <= n - 4u64 && bytes[cur + 1u64] == '!' && bytes[cur + 2u64] == '-' && bytes[cur + 3u64] == '-' {
+                    cur += 4u64
+                    out.push(.Token(SpannedToken { token: .Cdo, span: Span { start: tok_start, end: cur } }))
+                } else {
+                    cur += 1u64
+                    out.push(.Token(SpannedToken { token: .Delim(0x3Cu32), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            21u8 => {
+                let d2: DecodedCp = decode_preprocessed(bytes, cur + 1u64)
+                if is_valid_escape_pair(0x5Cu32, d2.cp) {
+                    pos = cur
+                    push_ident_like_cv_general(src, mut pos, tok_start, depth, max_depth, mut out, mut warnings)
+                    cur = pos
+                } else {
+                    warnings.push(CssWarning.new(.InvalidEscape, Span { start: tok_start, end: cur + 1u64 }, "invalid backslash escape before newline"))
+                    cur += 1u64
+                    out.push(.Token(SpannedToken { token: .Delim(0x5Cu32), span: Span { start: tok_start, end: cur } }))
+                }
+            },
+            22u8 => {
+                pos = cur
+                push_ident_like_cv_general(src, mut pos, tok_start, depth, max_depth, mut out, mut warnings)
+                cur = pos
+            },
+            _ => {
+                cur += 1u64
+                out.push(.Token(SpannedToken { token: .Delim(b.to_u32()), span: Span { start: tok_start, end: cur } }))
+            },
+        }
+    }
+    pos = cur
+    false
+}
+
+// --- Fused Declaration Extraction (§5.4.5) ---
+
+/// Fast custom-property check on an already-tokenized `<ident-token>` string.
+@inline(always)
+priv fn ident_is_custom_prop(name: str) -> bool {
+    if name.len() < 3u64 {
+        return false
+    }
+    let bs: [u8] = name
+    bs[0u64] == '-' && bs[1u64] == '-' && is_valid_css_ident(name)
+}
+
+/// Emplace a `Declaration` directly into `decls` from pre-scanned non-whitespace landmarks
+/// `(first_nw, last_nw, prev_nw, nw_count)` inside `values[val_start..val_end]`, avoiding 72-byte `sret` copies.
+@inline(always)
+@overflow(wrap)
+priv fn push_declaration_fast(
+    mut decls: Vec<Declaration>,
+    values: [ComponentValue],
+    move prop_name: str,
+    decl_span: Span,
+    val_start: u64,
+    val_end: u64,
+    first_nw: u64,
+    last_nw: u64,
+    prev_nw: u64,
+    nw_count: u64,
+    is_custom: bool,
+) {
+    let vlen: u64 = values.len()
+    if nw_count == 0u64 {
+        if is_custom && val_end > val_start && val_start < vlen {
+            decls.push(Declaration { name: prop_name, value: clone_cv_single(values[val_start]), important: false, span: decl_span })
+            return
+        }
+        decls.push(Declaration { name: prop_name, value: [], important: false, span: decl_span })
+        return
+    }
+    if nw_count == 1u64 {
+        if first_nw < vlen {
+            decls.push(Declaration { name: prop_name, value: clone_cv_single(values[first_nw]), important: false, span: decl_span })
+            return
+        }
+        decls.push(Declaration { name: prop_name, value: [], important: false, span: decl_span })
+        return
+    }
+
+    // Check `!important` using already-known `last_nw` and `prev_nw` landmarks!
+    let is_imp_ident: bool = if last_nw < vlen {
+        match values[last_nw] {
             .Token(st) => match st.token {
-                .Ident(w) => std.text.eq_ignore_ascii_case(w, "important"),
+                .Ident(w) => is_ascii_important(w),
                 _ => false,
             },
             _ => false,
         }
-        if is_imp_ident {
-            let i_bang: u64 = i_imp - 1u64
-            while i_bang > 0u64 && raw_vals[i_bang - 1u64].is_whitespace() {
-                i_bang -= 1u64
+    } else {
+        false
+    }
+    if is_imp_ident && prev_nw < vlen {
+        let is_bang: bool = match values[prev_nw] {
+            .Token(st) => match st.token {
+                .Delim(cp) => cp == 0x21u32,
+                _ => false,
+            },
+            _ => false,
+        }
+        if is_bang {
+            let trimmed_end: u64 = prev_nw
+            while trimmed_end > first_nw && values[trimmed_end - 1u64].is_whitespace() {
+                trimmed_end -= 1u64
             }
-            if i_bang > 0u64 {
-                let is_bang: bool = match raw_vals[i_bang - 1u64] {
-                    .Token(st) => st.token == .Delim(0x21u32),
-                    _ => false,
+            if first_nw >= trimmed_end {
+                if is_custom && prev_nw > val_start && val_start < vlen {
+                    decls.push(Declaration { name: prop_name, value: clone_cv_single(values[val_start]), important: true, span: decl_span })
+                    return
                 }
-                if is_bang {
-                    important = true
-                    cut_end = i_bang - 1u64
-                }
+                decls.push(Declaration { name: prop_name, value: [], important: true, span: decl_span })
+                return
             }
+            let out: Vec<ComponentValue> = if trimmed_end - first_nw == 1u64 && first_nw < vlen {
+                clone_cv_single(values[first_nw])
+            } else {
+                clone_cv_range(values, first_nw, trimmed_end)
+            }
+            decls.push(Declaration { name: prop_name, value: out, important: true, span: decl_span })
+            return
         }
     }
 
-    // Trim leading/trailing whitespace, preserving a single space for whitespace-only custom properties.
-    let start: u64 = 0u64
-    let trimmed_end: u64 = cut_end
-    while start < trimmed_end && raw_vals[start].is_whitespace() {
-        start += 1u64
-    }
-    while trimmed_end > start && raw_vals[trimmed_end - 1u64].is_whitespace() {
-        trimmed_end -= 1u64
-    }
-    if start == trimmed_end && is_custom_prop && cut_end > 0u64 {
-        // Whitespace-only custom property value (e.g. `--empty: ;`): preserve one whitespace token.
-        let one_ws: Vec<ComponentValue> = [raw_vals[0u64].clone()]
-        return (one_ws, important)
-    }
-    let out: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(trimmed_end - start)
-    for i in start..trimmed_end {
-        out.push(raw_vals[i].clone())
-    }
-    (out, important)
+    decls.push(Declaration { name: prop_name, value: clone_cv_range(values, first_nw, last_nw + 1u64), important: false, span: decl_span })
 }
 
-/// Try parsing a slice of component values `item` (already delimited by `;` / block end) as a
-/// `Declaration` (`<ident> : <value> [!important]`). Returns `.None` and logs a warning if malformed.
-priv fn parse_declaration_item(item: [ComponentValue], mut warnings: Vec<CssWarning>) -> Option<Declaration> {
-    let n: u64 = item.len()
-    let i: u64 = 0u64
-    while i < n && item[i].is_whitespace() {
+/// Try parsing `values[item_start..item_end]` (delimited by `;` / block end) and pushing into `decls`.
+@overflow(wrap)
+priv fn parse_declaration_slice_into(
+    mut decls: Vec<Declaration>,
+    values: [ComponentValue],
+    item_start: u64,
+    item_end: u64,
+    mut warnings: Vec<CssWarning>,
+) {
+    let i: u64 = item_start
+    while i < item_end && values[i].is_whitespace() {
         i += 1u64
     }
-    if i >= n {
-        return .None
+    if i >= item_end {
+        return
     }
-    let decl_start_span: Span = item[i].span()
-    let decl_full_span: Span = span_of_values(item[i..n], decl_start_span)
+    let decl_start_span: Span = values[i].span()
+    let decl_full_span: Span = Span.merge(decl_start_span, values[item_end - 1u64].span())
 
-    let prop_name: str = match item[i] {
+    let prop_name: str = match values[i] {
         .Token(st) => match st.token {
             .Ident(s) => s.clone(),
             _ => {
@@ -331,7 +1082,7 @@ priv fn parse_declaration_item(item: [ComponentValue], mut warnings: Vec<CssWarn
                     decl_full_span,
                     "expected property identifier at start of declaration",
                 ))
-                return .None
+                return
             },
         },
         _ => {
@@ -340,15 +1091,15 @@ priv fn parse_declaration_item(item: [ComponentValue], mut warnings: Vec<CssWarn
                 decl_full_span,
                 "expected property identifier at start of declaration",
             ))
-            return .None
+            return
         },
     }
     i += 1u64
-    while i < n && item[i].is_whitespace() {
+    while i < item_end && values[i].is_whitespace() {
         i += 1u64
     }
-    let has_colon: bool = if i < n {
-        match item[i] {
+    let has_colon: bool = if i < item_end {
+        match values[i] {
             .Token(st) => st.token is .Colon,
             _ => false,
         }
@@ -361,31 +1112,35 @@ priv fn parse_declaration_item(item: [ComponentValue], mut warnings: Vec<CssWarn
             decl_full_span,
             "missing ':' in CSS declaration '${prop_name}'",
         ))
-        return .None
+        return
     }
-    i += 1u64
-    let is_custom: bool = is_valid_custom_property(prop_name)
-    let (val, important): (Vec<ComponentValue>, bool) = extract_important(item[i..n], is_custom)
-    .Some(Declaration { name: prop_name, value: val, important, span: decl_full_span })
+    let val_start: u64 = i + 1u64
+    let is_custom: bool = ident_is_custom_prop(prop_name)
+    let first_nw: u64 = val_start
+    let last_nw: u64 = val_start
+    let prev_nw: u64 = val_start
+    let nw_count: u64 = 0u64
+    let k: u64 = val_start
+    while k < item_end {
+        if !values[k].is_whitespace() {
+            if nw_count == 0u64 {
+                first_nw = k
+            }
+            prev_nw = last_nw
+            last_nw = k
+            nw_count += 1u64
+        }
+        k += 1u64
+    }
+    push_declaration_fast(
+        mut decls, values, move prop_name, decl_full_span, val_start, item_end, first_nw, last_nw, prev_nw, nw_count, is_custom,
+    )
 }
 
-// --- ComponentValue-Level Rule & Block Parsers ---
-
-priv fn cv_is_semicolon(cv: ComponentValue) -> bool {
-    match cv {
-        .Token(st) => st.token is .Semicolon,
-        _ => false,
-    }
-}
-
-priv fn cv_is_curly_block(cv: ComponentValue) -> bool {
-    match cv {
-        .SimpleBlock(sb) => sb.kind is .Curly,
-        _ => false,
-    }
-}
+// --- ComponentValue-Level Rule & Block Parsers (for nested blocks & `@media`/`@supports`/`@layer`) ---
 
 /// Parse an `@`-rule from a `ComponentValue` slice starting at `values[pos]` (which must be an `AtKeyword`).
+@overflow(wrap)
 priv fn consume_at_rule_cv(
     values: [ComponentValue],
     mut pos: u64,
@@ -403,10 +1158,12 @@ priv fn consume_at_rule_cv(
         _ => "",
     }
     pos += 1u64
-    let raw_prelude: Vec<ComponentValue> = []
+    let prelude_start: u64 = pos
+    let prelude_end: u64 = pos
     let block: Option<SimpleBlock> = .None
     let end_off: u64 = at_span.end
-    while pos < values.len() {
+    let n: u64 = values.len()
+    while pos < n {
         let cur: view ComponentValue = values[pos]
         if cv_is_semicolon(cur) {
             end_off = cur.span().end
@@ -420,10 +1177,10 @@ priv fn consume_at_rule_cv(
             break
         }
         end_off = cur.span().end
-        raw_prelude.push(cur.to_owned())
         pos += 1u64
+        prelude_end = pos
     }
-    let prelude: Vec<ComponentValue> = trim_component_values(raw_prelude.view_of())
+    let prelude: Vec<ComponentValue> = trim_component_values(values[prelude_start..prelude_end])
     let nested_rules: Vec<Rule> = []
     let declarations: Vec<Declaration> = []
 
@@ -493,9 +1250,10 @@ priv fn consume_at_rule_cv(
 }
 
 /// Parse a declaration-only block (e.g. `@font-face`, `@property`, keyframe block).
+@overflow(wrap)
 priv fn parse_declarations_only_cv(values: [ComponentValue], mut warnings: Vec<CssWarning>) -> Vec<Declaration> {
-    let decls: Vec<Declaration> = []
     let n: u64 = values.len()
+    let decls: Vec<Declaration> = if n > 0u64 { Vec.with_capacity<Declaration>(6u64) } else { [] }
     let pos: u64 = 0u64
     while pos < n {
         while pos < n && (values[pos].is_whitespace() || cv_is_semicolon(values[pos])) {
@@ -508,9 +1266,7 @@ priv fn parse_declarations_only_cv(values: [ComponentValue], mut warnings: Vec<C
         while pos < n && !cv_is_semicolon(values[pos]) {
             pos += 1u64
         }
-        if parse_declaration_item(values[item_start..pos], mut warnings) is .Some(d) {
-            decls.push(move d)
-        }
+        parse_declaration_slice_into(mut decls, values, item_start, pos, mut warnings)
         if pos < n && cv_is_semicolon(values[pos]) {
             pos += 1u64
         }
@@ -519,6 +1275,7 @@ priv fn parse_declarations_only_cv(values: [ComponentValue], mut warnings: Vec<C
 }
 
 /// Parse keyframe rules (`from { ... }`, `50% { ... }`, `to { ... }`) inside `@keyframes`.
+@overflow(wrap)
 priv fn parse_keyframe_rules_cv(
     values: [ComponentValue],
     depth: u64,
@@ -536,7 +1293,8 @@ priv fn parse_keyframe_rules_cv(
             break
         }
         let rule_start: u64 = values[pos].span().start
-        let raw_prelude: Vec<ComponentValue> = []
+        let prelude_start: u64 = pos
+        let prelude_end: u64 = pos
         let found_block: Option<SimpleBlock> = .None
         while pos < n {
             if values[pos] is .SimpleBlock(sb) && sb.kind is .Curly {
@@ -544,11 +1302,11 @@ priv fn parse_keyframe_rules_cv(
                 pos += 1u64
                 break
             }
-            raw_prelude.push(values[pos].clone())
             pos += 1u64
+            prelude_end = pos
         }
         if found_block is .Some(sb) {
-            let prelude: Vec<ComponentValue> = trim_component_values(raw_prelude.view_of())
+            let prelude: Vec<ComponentValue> = trim_component_values(values[prelude_start..prelude_end])
             let decls: Vec<Declaration> = if depth >= max_depth {
                 warnings.push(CssWarning.new(.MaxDepthExceeded, sb.span, "maximum CSS nesting depth exceeded"))
                 []
@@ -563,91 +1321,163 @@ priv fn parse_keyframe_rules_cv(
                 nested_rules: [],
                 span,
             })
-        } else if raw_prelude.len() > 0u64 {
-            let err_span: Span = span_of_values(raw_prelude.view_of(), Span.new(rule_start, rule_start))
+        } else if prelude_end > prelude_start {
+            let err_span: Span = span_of_values(values[prelude_start..prelude_end], Span.new(rule_start, rule_start))
             warnings.push(CssWarning.new(.MalformedRule, err_span, "keyframe rule missing '{ ... }' block"))
         }
     }
     rules
 }
 
-/// True if `values[start..]` starts with `<ident> <ws>* :` and returns `(is_decl_head, is_custom_prop)`.
-priv fn check_decl_head(values: [ComponentValue], start: u64, end: u64) -> (bool, bool) {
-    if start >= end {
-        return (false, false)
-    }
-    let is_custom: bool = match values[start] {
-        .Token(st) => match st.token {
-            .Ident(s) => is_valid_custom_property(s),
-            _ => return (false, false),
-        },
-        _ => return (false, false),
-    }
-    let j: u64 = start + 1u64
-    while j < end && values[j].is_whitespace() {
-        j += 1u64
-    }
-    if j < end {
-        let is_colon: bool = match values[j] {
-            .Token(st) => st.token is .Colon,
-            _ => false,
-        }
-        return (is_colon, is_custom)
-    }
-    (false, false)
-}
-
-/// W3C CSS Syntax L3 §5.4.4 & CSS Nesting L1: parse a style rule block containing declarations,
-/// nested qualified rules (`& ... { ... }`, `a:hover { ... }`, `.child { ... }`), and nested at-rules.
+/// W3C CSS Syntax L3 §5.4.4 & CSS Nesting L1: fused single-pass style rule block parser
+/// with single-scan declaration value & `!important` landmark tracking.
+@overflow(wrap)
 priv fn parse_style_block_cv(
     values: [ComponentValue],
     depth: u64,
     max_depth: u64,
     mut warnings: Vec<CssWarning>,
 ) -> (Vec<Declaration>, Vec<Rule>) {
-    let decls: Vec<Declaration> = []
-    let nested: Vec<Rule> = []
     let n: u64 = values.len()
+    let decls: Vec<Declaration> = if n > 0u64 { Vec.with_capacity<Declaration>(8u64) } else { [] }
+    let nested: Vec<Rule> = []
     let pos: u64 = 0u64
 
     while pos < n {
-        while pos < n && (values[pos].is_whitespace() || cv_is_semicolon(values[pos])) {
-            pos += 1u64
+        // Inline whitespace / semicolon skip
+        while pos < n {
+            if values[pos] is .Token(wst) && (wst.token is .Whitespace || wst.token is .Semicolon) {
+                pos += 1u64
+            } else {
+                break
+            }
         }
         if pos >= n {
             break
         }
-        // Nested @-rule (e.g. `@media`, `@supports`, `@container`, `@top-center`).
-        let is_at: bool = match values[pos] {
-            .Token(st) => st.token is .AtKeyword(_),
-            _ => false,
-        }
-        if is_at {
-            let ar: Rule = consume_at_rule_cv(values, mut pos, true, depth, max_depth, mut warnings)
-            nested.push(move ar)
-            continue
-        }
-
         let item_start: u64 = pos
-        let (has_decl_head, is_custom): (bool, bool) = check_decl_head(values, item_start, n)
+        let first_cv: view ComponentValue = values[item_start]
 
-        if has_decl_head && is_custom {
-            // Custom properties (`--*`) may contain arbitrary token streams including `{ ... }` up to `;` or EOF.
-            while pos < n && !cv_is_semicolon(values[pos]) {
-                pos += 1u64
+        if first_cv is .Token(st) {
+            if st.token is .AtKeyword(_) {
+                let ar: Rule = consume_at_rule_cv(values, mut pos, true, depth, max_depth, mut warnings)
+                nested.push(move ar)
+                continue
             }
-            if parse_declaration_item(values[item_start..pos], mut warnings) is .Some(d) {
-                decls.push(move d)
+            if st.token is .Ident(prop_ref) {
+                let j: u64 = item_start + 1u64
+                let is_colon: bool = if j < n {
+                    if values[j] is .Token(cst) && cst.token is .Colon {
+                        true
+                    } else {
+                        while j < n && values[j].is_whitespace() {
+                            j += 1u64
+                        }
+                        if j < n && values[j] is .Token(cst2) {
+                            cst2.token is .Colon
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+                if is_colon {
+                    let is_custom: bool = ident_is_custom_prop(prop_ref)
+                    let val_start: u64 = j + 1u64
+                    let scan: u64 = val_start
+                    let found_curly: bool = false
+                    let first_nw: u64 = val_start
+                    let last_nw: u64 = val_start
+                    let prev_nw: u64 = val_start
+                    let nw_count: u64 = 0u64
+
+                    while scan < n {
+                        let cv: view ComponentValue = values[scan]
+                        if cv is .Token(vst) {
+                            if vst.token is .Semicolon {
+                                break
+                            }
+                            if !(vst.token is .Whitespace) {
+                                if nw_count == 0u64 {
+                                    first_nw = scan
+                                }
+                                prev_nw = last_nw
+                                last_nw = scan
+                                nw_count += 1u64
+                            }
+                        } else if !is_custom && cv is .SimpleBlock(sb) && sb.kind is .Curly {
+                            found_curly = true
+                            break
+                        } else {
+                            if nw_count == 0u64 {
+                                first_nw = scan
+                            }
+                            prev_nw = last_nw
+                            last_nw = scan
+                            nw_count += 1u64
+                        }
+                        scan += 1u64
+                    }
+
+                    if !found_curly {
+                        let decl_end: u64 = if scan > 0u64 && scan <= n { values[scan - 1u64].span().end } else { st.span.end }
+                        let decl_span: Span = Span { start: st.span.start, end: decl_end }
+                        push_declaration_fast(
+                            mut decls, values, prop_ref.clone(), decl_span, val_start, scan, first_nw, last_nw, prev_nw, nw_count, is_custom,
+                        )
+                        pos = if scan < n { scan + 1u64 } else { scan }
+                        continue
+                    }
+
+                    // Nested qualified rule starting with `ident:` (e.g. `a:hover { ... }`)
+                    let rule_start: u64 = st.span.start
+                    let pe: u64 = scan
+                    while pe > item_start && values[pe - 1u64].is_whitespace() {
+                        pe -= 1u64
+                    }
+                    let prelude: Vec<ComponentValue> = clone_cv_range(values, item_start, pe)
+                    if values[scan] is .SimpleBlock(sb) {
+                        let block_copy: SimpleBlock = sb.clone()
+                        let block_span: Span = block_copy.span
+                        pos = scan + 1u64
+                        if depth >= max_depth {
+                            warnings.push(CssWarning.new(
+                                .MaxDepthExceeded,
+                                block_span,
+                                "maximum CSS nesting depth (${max_depth}) exceeded",
+                            ))
+                            nested.push(.QualifiedRule {
+                                prelude,
+                                block: block_copy,
+                                declarations: [],
+                                nested_rules: [],
+                                span: Span.new(rule_start, block_span.end),
+                            })
+                        } else {
+                            let (child_decls, child_rules): (Vec<Declaration>, Vec<Rule>) = parse_style_block_cv(
+                                block_copy.value.view_of(),
+                                depth + 1u64,
+                                max_depth,
+                                mut warnings,
+                            )
+                            nested.push(.QualifiedRule {
+                                prelude,
+                                block: block_copy,
+                                declarations: child_decls,
+                                nested_rules: child_rules,
+                                span: Span.new(rule_start, block_span.end),
+                            })
+                        }
+                    } else {
+                        pos = scan + 1u64
+                    }
+                    continue
+                }
             }
-            if pos < n && cv_is_semicolon(values[pos]) {
-                pos += 1u64
-            }
-            continue
         }
 
-        // Scan forward until `;` or a `{ ... }` SimpleBlock (or EOF).
-        // If we hit `{ ... }` before `;`, this is a nested qualified rule (CSS Nesting L1),
-        // even when it started with `ident:` (e.g. `a:hover { color: red; }`)!
+        // General statement inside style block: nested qualified rule (e.g. `&:hover { ... }`, `.child { ... }`) or malformed decl.
         let scan: u64 = item_start
         let found_curly: bool = false
         while scan < n && !cv_is_semicolon(values[scan]) {
@@ -697,10 +1527,7 @@ priv fn parse_style_block_cv(
                 pos = scan + 1u64
             }
         } else {
-            // Terminated by `;` or EOF without `{ ... }`: parse as declaration (or warn & skip if invalid).
-            if parse_declaration_item(values[item_start..scan], mut warnings) is .Some(d) {
-                decls.push(move d)
-            }
+            parse_declaration_slice_into(mut decls, values, item_start, scan, mut warnings)
             pos = if scan < n && cv_is_semicolon(values[scan]) { scan + 1u64 } else { scan }
         }
     }
@@ -708,7 +1535,8 @@ priv fn parse_style_block_cv(
     (decls, nested)
 }
 
-/// Parse a list of rules from a `ComponentValue` slice (§5.4.1).
+/// Parse a list of rules from a `ComponentValue` slice (used for nested `@media`/`@supports`/`@layer` bodies).
+@overflow(wrap)
 priv fn parse_rule_list_cv(
     values: [ComponentValue],
     top_level: bool,
@@ -716,85 +1544,68 @@ priv fn parse_rule_list_cv(
     max_depth: u64,
     mut warnings: Vec<CssWarning>,
 ) -> Vec<Rule> {
-    let rules: Vec<Rule> = []
     let n: u64 = values.len()
+    let rules: Vec<Rule> = if n > 0u64 { Vec.with_capacity<Rule>(4u64) } else { [] }
     let pos: u64 = 0u64
 
     while pos < n {
         let cur: view ComponentValue = values[pos]
-        if cur.is_whitespace() {
+        if cur.is_whitespace() || cv_is_semicolon(cur) {
             pos += 1u64
             continue
         }
-        // Top-level CDO (`<!--`) and CDC (`-->`) are ignored per W3C CSS Syntax L3 §5.4.1.
-        if top_level {
-            let is_cdo_cdc: bool = match cur {
-                .Token(st) => st.token is .Cdo || st.token is .Cdc,
-                _ => false,
-            }
-            if is_cdo_cdc {
+        if cur is .Token(st) {
+            if top_level && (st.token is .Cdo || st.token is .Cdc) {
                 pos += 1u64
                 continue
             }
-        }
-        // Stray closing delimiters or empty semicolons at rule level: warn and recover.
-        let is_stray_close: bool = match cur {
-            .Token(st) => st.token is .RightCurly || st.token is .RightSquare || st.token is .RightParen,
-            _ => false,
-        }
-        if is_stray_close {
-            warnings.push(CssWarning.new(
-                .UnexpectedClosingToken,
-                cur.span(),
-                "unexpected closing delimiter at rule level",
-            ))
-            pos += 1u64
-            continue
-        }
-        if cv_is_semicolon(cur) {
-            pos += 1u64
-            continue
-        }
-        let is_at: bool = match cur {
-            .Token(st) => st.token is .AtKeyword(_),
-            _ => false,
-        }
-        if is_at {
-            let ar: Rule = consume_at_rule_cv(values, mut pos, false, depth, max_depth, mut warnings)
-            rules.push(move ar)
-            continue
+            if st.token is .RightCurly || st.token is .RightSquare || st.token is .RightParen {
+                warnings.push(CssWarning.new(
+                    .UnexpectedClosingToken,
+                    st.span,
+                    "unexpected closing delimiter at rule level",
+                ))
+                pos += 1u64
+                continue
+            }
+            if st.token is .AtKeyword(_) {
+                let ar: Rule = consume_at_rule_cv(values, mut pos, false, depth, max_depth, mut warnings)
+                rules.push(move ar)
+                continue
+            }
         }
 
-        // Qualified rule: collect prelude until `{ ... }` SimpleBlock (or EOF).
+        // Qualified rule: scan prelude indices directly (no intermediate `raw_prelude` or `Option<SimpleBlock>`).
         let rule_start: u64 = cur.span().start
-        let raw_prelude: Vec<ComponentValue> = []
-        let found_block: Option<SimpleBlock> = .None
+        let prelude_start: u64 = pos
+        let prelude_end: u64 = pos
+        let block_idx: u64 = 0u64
+        let found_curly: bool = false
         while pos < n {
             if values[pos] is .SimpleBlock(sb) && sb.kind is .Curly {
-                found_block = .Some(sb.clone())
+                block_idx = pos
+                found_curly = true
                 pos += 1u64
                 break
             }
-            // Stop recovering a stray top-level `}` so subsequent rules aren't swallowed.
-            let hit_stray_rbrace: bool = match values[pos] {
-                .Token(st) => st.token is .RightCurly,
-                _ => false,
-            }
-            if hit_stray_rbrace {
+            if values[pos] is .Token(rst) && rst.token is .RightCurly {
                 warnings.push(CssWarning.new(
                     .UnexpectedClosingToken,
-                    values[pos].span(),
+                    rst.span,
                     "unexpected '}' inside rule prelude",
                 ))
                 pos += 1u64
                 break
             }
-            raw_prelude.push(values[pos].clone())
             pos += 1u64
+            prelude_end = pos
         }
-        if found_block is .Some(sb) {
-            let prelude: Vec<ComponentValue> = trim_component_values(raw_prelude.view_of())
-            let block_span: Span = sb.span
+        if found_curly && values[block_idx] is .SimpleBlock(sb_ref) {
+            while prelude_end > prelude_start && values[prelude_end - 1u64].is_whitespace() {
+                prelude_end -= 1u64
+            }
+            let prelude: Vec<ComponentValue> = clone_cv_range(values, prelude_start, prelude_end)
+            let block_span: Span = sb_ref.span
             if depth >= max_depth {
                 warnings.push(CssWarning.new(
                     .MaxDepthExceeded,
@@ -803,28 +1614,28 @@ priv fn parse_rule_list_cv(
                 ))
                 rules.push(.QualifiedRule {
                     prelude,
-                    block: sb,
+                    block: sb_ref.clone(),
                     declarations: [],
                     nested_rules: [],
-                    span: Span.new(rule_start, block_span.end),
+                    span: Span { start: rule_start, end: block_span.end },
                 })
             } else {
                 let (decls, child_rules): (Vec<Declaration>, Vec<Rule>) = parse_style_block_cv(
-                    sb.value.view_of(),
+                    sb_ref.value.view_of(),
                     depth + 1u64,
                     max_depth,
                     mut warnings,
                 )
                 rules.push(.QualifiedRule {
                     prelude,
-                    block: sb,
+                    block: sb_ref.clone(),
                     declarations: decls,
                     nested_rules: child_rules,
-                    span: Span.new(rule_start, block_span.end),
+                    span: Span { start: rule_start, end: block_span.end },
                 })
             }
-        } else if raw_prelude.len() > 0u64 {
-            let err_span: Span = span_of_values(raw_prelude.view_of(), Span.new(rule_start, rule_start))
+        } else if prelude_end > prelude_start && prelude_end <= n {
+            let err_span: Span = span_of_values(values[prelude_start..prelude_end], Span { start: rule_start, end: rule_start })
             warnings.push(CssWarning.new(
                 .MalformedRule,
                 err_span,
@@ -836,63 +1647,233 @@ priv fn parse_rule_list_cv(
     rules
 }
 
+// --- Top-Level Direct Streaming Stylesheet Parser (Zero `Vec<SpannedToken>`, Zero `raw_prelude`, Zero top-level `sb.clone`) ---
+
+/// Stream a top-level `@`-rule directly from `src` starting at `@` (`bytes[pos] == '@'`).
+@overflow(wrap)
+priv fn consume_at_rule_stream(
+    src: view str,
+    mut pos: u64,
+    max_depth: u64,
+    mut warnings: Vec<CssWarning>,
+) -> Rule {
+    let bytes: [u8] = src
+    let at_start: u64 = pos
+    pos += 1u64 // consume `@`
+    let name: str = consume_ident_fast(src, mut pos, mut warnings)
+    let n: u64 = bytes.len()
+
+    let prelude: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(12u64)
+    let hit_curly: bool = stream_cv_loop(src, mut pos, 0u64, max_depth, STOP_AT_PRELUDE, mut prelude, mut warnings)
+    let block: Option<SimpleBlock> = .None
+    let end_off: u64 = if hit_curly {
+        let sb: SimpleBlock = consume_simple_block_stream(src, mut pos, .Curly, 0u64, max_depth, mut warnings)
+        let e: u64 = sb.span.end
+        block = .Some(move sb)
+        e
+    } else if pos < n && bytes[pos] == ';' {
+        pos += 1u64
+        pos
+    } else if prelude.len() > 0u64 {
+        prelude[prelude.len() - 1u64].span().end
+    } else {
+        pos
+    }
+    pop_trailing_whitespace(mut prelude)
+
+    let nested_rules: Vec<Rule> = []
+    let declarations: Vec<Declaration> = []
+    if block is .Some(sb) {
+        if 0u64 >= max_depth {
+            warnings.push(CssWarning.new(
+                .MaxDepthExceeded,
+                sb.span,
+                "maximum CSS nesting depth (${max_depth}) exceeded inside @${name}",
+            ))
+        } else {
+            match classify_at_rule(name) {
+                .ConditionalGroup => {
+                    nested_rules = parse_rule_list_cv(sb.value.view_of(), false, 1u64, max_depth, mut warnings)
+                },
+                .Keyframes => {
+                    nested_rules = parse_keyframe_rules_cv(sb.value.view_of(), 1u64, max_depth, mut warnings)
+                },
+                .DeclarationsOnly => {
+                    declarations = parse_declarations_only_cv(sb.value.view_of(), mut warnings)
+                },
+                .MixedPage => {
+                    let (decls, rules): (Vec<Declaration>, Vec<Rule>) = parse_style_block_cv(
+                        sb.value.view_of(),
+                        1u64,
+                        max_depth,
+                        mut warnings,
+                    )
+                    declarations = move decls
+                    nested_rules = move rules
+                },
+                .Generic => (),
+            }
+        }
+    }
+
+    .AtRule {
+        name,
+        prelude,
+        block,
+        nested_rules,
+        declarations,
+        span: Span { start: at_start, end: end_off },
+    }
+}
+
+/// Stream a complete CSS stylesheet directly from `src` into `ParseResult` with zero intermediate
+/// `Vec<SpannedToken>` and zero intermediate top-level `Vec<ComponentValue>`.
+@overflow(wrap)
+priv fn parse_stylesheet_stream(src: view str, opts: ParseOptions) -> ParseResult {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let max_d: u64 = if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
+    let rules: Vec<Rule> = if n > 0u64 { Vec.with_capacity<Rule>(n / 180u64 + 8u64) } else { [] }
+    let warnings: Vec<CssWarning> = []
+    let pos: u64 = 0u64
+
+    while pos < n {
+        // Fast skip inter-rule whitespace, comments, empty `;`, and top-level CDO/CDC directly on raw bytes.
+        let b: u8 = bytes[pos]
+        if TOK_BYTE_CLASS[b.to_u64()] == 1u8 {
+            pos += 1u64
+            while pos < n && TOK_BYTE_CLASS[bytes[pos].to_u64()] == 1u8 {
+                pos += 1u64
+            }
+            continue
+        }
+        if b == '/' && pos + 1u64 < n && bytes[pos + 1u64] == '*' {
+            skip_comments_parser(bytes, mut pos, mut warnings)
+            continue
+        }
+        if b == ';' {
+            pos += 1u64
+            continue
+        }
+        if b == '<' && n >= 4u64 && pos <= n - 4u64 && bytes[pos + 1u64] == '!' && bytes[pos + 2u64] == '-' && bytes[pos + 3u64] == '-' {
+            pos += 4u64
+            continue
+        }
+        if b == '-' && n >= 3u64 && pos <= n - 3u64 && bytes[pos + 1u64] == '-' && bytes[pos + 2u64] == '>' {
+            pos += 3u64
+            continue
+        }
+        if b == '}' || b == ']' || b == ')' {
+            warnings.push(CssWarning.new(
+                .UnexpectedClosingToken,
+                Span { start: pos, end: pos + 1u64 },
+                "unexpected closing delimiter at rule level",
+            ))
+            pos += 1u64
+            continue
+        }
+        if b == '@' && starts_ident_at(bytes, pos + 1u64) {
+            let ar: Rule = consume_at_rule_stream(src, mut pos, max_d, mut warnings)
+            rules.push(move ar)
+            continue
+        }
+
+        // Qualified rule: stream prelude directly into `prelude` until `{`, stray `}`, or EOF.
+        let rule_start: u64 = pos
+        let prelude: Vec<ComponentValue> = Vec.with_capacity<ComponentValue>(16u64)
+        let found_curly: bool = stream_cv_loop(src, mut pos, 0u64, max_d, STOP_QUAL_PRELUDE, mut prelude, mut warnings)
+        pop_trailing_whitespace(mut prelude)
+
+        if found_curly {
+            let sb: SimpleBlock = consume_simple_block_stream(src, mut pos, .Curly, 0u64, max_d, mut warnings)
+            let block_span: Span = sb.span
+            let (decls, child_rules): (Vec<Declaration>, Vec<Rule>) = parse_style_block_cv(
+                sb.value.view_of(),
+                1u64,
+                max_d,
+                mut warnings,
+            )
+            rules.push(.QualifiedRule {
+                prelude,
+                block: sb,
+                declarations: decls,
+                nested_rules: child_rules,
+                span: Span { start: rule_start, end: block_span.end },
+            })
+        } else if prelude.len() > 0u64 {
+            let err_span: Span = span_of_values(prelude.view_of(), Span { start: rule_start, end: rule_start })
+            warnings.push(CssWarning.new(
+                .MalformedRule,
+                err_span,
+                "qualified rule reached end of input without '{ ... }' block",
+            ))
+        }
+    }
+
+    ParseResult { stylesheet: Stylesheet { rules }, warnings }
+}
+
+/// Internal streaming helper for `parse_component_values*`.
+@overflow(wrap)
+priv fn parse_component_values_stream(
+    src: view str,
+    opts: ParseOptions,
+) -> (Vec<ComponentValue>, Vec<CssWarning>) {
+    let n: u64 = src.len()
+    let max_d: u64 = if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
+    let out: Vec<ComponentValue> = if n > 0u64 { Vec.with_capacity<ComponentValue>(n / 6u64 + 8u64) } else { [] }
+    let warnings: Vec<CssWarning> = []
+    let pos: u64 = 0u64
+    let _ = stream_cv_loop(src, mut pos, 0u64, max_d, STOP_EOF, mut out, mut warnings)
+    (out, warnings)
+}
+
 // --- Public Entry Points ---
 
 /// Parse raw CSS bytes into a list of W3C CSS Syntax Level 3 `ComponentValue`s.
 pub fn parse_component_values_bytes(bytes: [u8], opts: ParseOptions) -> (Vec<ComponentValue>, Vec<CssWarning>) {
-    let TokenizeResult { tokens, warnings, .. } = tokenize_bytes_full(bytes)
-    let out: Vec<ComponentValue> = []
-    let pos: u64 = 0u64
-    let max_d: u64 = if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
-    while pos < tokens.len() {
-        if consume_component_value_tokens(tokens.view_of(), mut pos, 0u64, max_d, mut warnings) is .Some(cv) {
-            out.push(move cv)
-        } else {
-            break
-        }
-    }
-    (out, warnings)
+    let s: str = bytes_to_valid_utf8(bytes)
+    parse_component_values_stream(s, opts)
 }
 
 /// Parse a CSS string into a list of `ComponentValue`s using default options (`max_depth = 64`).
 pub fn parse_component_values(src: str) -> Vec<ComponentValue> {
-    let (vals, _): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_bytes(src, ParseOptions.default())
+    let (vals, _): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_stream(src, ParseOptions.default())
     vals
 }
 
 /// Parse a CSS stylesheet from raw bytes with explicit `ParseOptions`, returning the AST and all
 /// non-fatal W3C recovery warnings. Never traps on any byte input.
 pub fn parse_stylesheet_bytes_with_options(bytes: [u8], opts: ParseOptions) -> ParseResult {
-    let max_d: u64 = if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
-    let (values, warnings): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_bytes(bytes, opts)
-    let rules: Vec<Rule> = parse_rule_list_cv(values.view_of(), true, 0u64, max_d, mut warnings)
-    ParseResult { stylesheet: Stylesheet { rules }, warnings }
+    let s: str = bytes_to_valid_utf8(bytes)
+    parse_stylesheet_stream(s, opts)
 }
 
 /// Parse a CSS stylesheet string with explicit `ParseOptions`, collecting recovery warnings.
 pub fn parse_stylesheet_with_options(src: str, opts: ParseOptions) -> ParseResult {
-    parse_stylesheet_bytes_with_options(src, opts)
+    parse_stylesheet_stream(src, opts)
 }
 
 /// Parse a CSS stylesheet string with default options (`max_depth = 64`), collecting recovery warnings.
 pub fn parse_stylesheet_with_warnings(src: str) -> ParseResult {
-    parse_stylesheet_bytes_with_options(src, ParseOptions.default())
+    parse_stylesheet_stream(src, ParseOptions.default())
 }
 
 /// Parse a CSS stylesheet string with default options (`max_depth = 64`) and tolerant recovery.
 pub fn parse_stylesheet(src: str) -> Stylesheet {
-    let ParseResult { stylesheet, .. } = parse_stylesheet_bytes_with_options(src, ParseOptions.default())
+    let ParseResult { stylesheet, .. } = parse_stylesheet_stream(src, ParseOptions.default())
     stylesheet
 }
 
 /// Parse raw CSS bytes into a `Stylesheet` with default options (`max_depth = 64`).
 pub fn parse_stylesheet_bytes(bytes: [u8]) -> Stylesheet {
-    let ParseResult { stylesheet, .. } = parse_stylesheet_bytes_with_options(bytes, ParseOptions.default())
+    let s: str = bytes_to_valid_utf8(bytes)
+    let ParseResult { stylesheet, .. } = parse_stylesheet_stream(s, ParseOptions.default())
     stylesheet
 }
 
 /// Parse a standalone CSS declaration list (e.g. an HTML `style="..."` attribute) into `Vec<Declaration>`.
 pub fn parse_declaration_list(src: str) -> Vec<Declaration> {
-    let (values, warnings): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_bytes(src, ParseOptions.default())
+    let (values, warnings): (Vec<ComponentValue>, Vec<CssWarning>) = parse_component_values_stream(src, ParseOptions.default())
     parse_declarations_only_cv(values.view_of(), mut warnings)
 }

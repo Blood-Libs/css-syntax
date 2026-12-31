@@ -63,6 +63,7 @@ pub struct SpannedToken {
 }
 
 /// Construct a `SpannedToken`.
+@inline(always)
 pub fn SpannedToken.new(move token: CssToken, span: Span) -> SpannedToken {
     SpannedToken { token, span }
 }
@@ -117,6 +118,7 @@ pub fn CssToken.kind_name(t: CssToken) -> str {
 }
 
 /// True if `t` is a `Whitespace` token.
+@inline(always)
 pub fn CssToken.is_whitespace(t: CssToken) -> bool {
     t is .Whitespace
 }

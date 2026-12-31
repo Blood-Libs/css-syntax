@@ -6,27 +6,116 @@ priv const EOF_CP: u32 = 0xFFFF_FFFFu32
 priv const REPLACEMENT_CP: u32 = 0xFFFDu32
 priv const MAX_UNICODE_CP: u32 = 0x10FFFFu32
 
+/// 256-byte ASCII dispatch table for fast CSS tokenization.
+/// 0=other ASCII delim, 1=ASCII ws (SP/TAB/LF/FF/CR), 2=ASCII ident-start (A-Z/a-z/_), 3=digit (0-9),
+/// 4=:, 5=;, 6=,, 7=(, 8=), 9=[, 10=], 11={, 12=}, 13="/', 14=#, 15=@, 16=-, 17=+, 18=.,
+/// 19=/, 20=<, 21=\, 22=NUL or non-ASCII (>=0x80).
+priv const TOK_BYTE_CLASS: [u8; 256] = [
+    22u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  1u8,  1u8,  0u8,  1u8,  1u8,  0u8,  0u8,
+     0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+     1u8,  0u8, 13u8, 14u8,  0u8,  0u8,  0u8, 13u8,  7u8,  8u8,  0u8, 17u8,  6u8, 16u8, 18u8, 19u8,
+     3u8,  3u8,  3u8,  3u8,  3u8,  3u8,  3u8,  3u8,  3u8,  3u8,  4u8,  5u8, 20u8,  0u8,  0u8,  0u8,
+    15u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  9u8, 21u8, 10u8,  0u8,  2u8,
+     0u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8, 11u8,  0u8, 12u8,  0u8,  0u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+]
+
+/// 256-byte LUT for fast ASCII ident continuation scanning:
+/// 1 = ASCII ident char (`A-Z`, `a-z`, `0-9`, `_`, `-`), 2 = slow path (`\`, NUL, `>=0x80`), 0 = terminator.
+priv const IDENT_BYTE_LUT: [u8; 256] = [
+     2u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+     0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+     0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  1u8,  0u8,  0u8,
+     1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+     0u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,
+     1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  0u8,  2u8,  0u8,  0u8,  1u8,
+     0u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,
+     1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  1u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+     2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,  2u8,
+]
+
+/// Exact IEEE-754 powers of 10 (`10^0..10^10`) for inline decimal number parsing.
+priv const POW10_F64: [f64; 11] = [
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+    100_000_000.0,
+    1_000_000_000.0,
+    10_000_000_000.0,
+]
+
 @derive(Copy, Eq)
 priv struct DecodedCp {
     cp: u32,
     next_pos: u64,
 }
 
+// --- Zero-Alloc SSO String Slicing & UTF-8 Bridge Helpers ---
+
+/// Materialize an owned `str` from a verified ASCII/UTF-8 byte slice of `src`.
+/// Uses inline 23-byte SSO (0 heap allocations) for all slices <= 23 bytes.
+@inline(always)
+priv fn slice_str(src: view str, start: u64, end: u64) -> str {
+    let v: view str = src[start..end]
+    v.to_owned()
+}
+
+/// True iff byte `b` stops an ASCII ident fast-path and requires the slow escape/NUL/UTF-8 decoder
+/// (`b == 0u8 || b >= 0x80u8 || b == '\\'`), computed in 2 ALU ops with zero LUT loads.
+@inline(always)
+@overflow(wrap)
+priv fn is_slow_ident_stop(b: u8) -> bool {
+    (b - 1u8) >= 0x7Fu8 || b == '\\'
+}
+
+/// Convert raw `[u8]` to a valid UTF-8 `str`, preserving exact byte offsets on valid UTF-8
+/// and applying W3C §3.3 preprocessing (replacing invalid UTF-8 with U+FFFD) on malformed bytes.
+@cold
+priv fn bytes_to_valid_utf8(bytes: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => preprocess_css_bytes(bytes),
+    }
+}
+
 // --- W3C CSS Syntax Level 3 §4.2 Character Classification ---
 
-@inline
+@inline(always)
 priv fn is_digit_cp(cp: u32) -> bool {
     cp >= 0x30u32 && cp <= 0x39u32
 }
 
-@inline
+@inline(always)
 priv fn is_hex_digit_cp(cp: u32) -> bool {
     (cp >= 0x30u32 && cp <= 0x39u32)
         || (cp >= 0x41u32 && cp <= 0x46u32)
         || (cp >= 0x61u32 && cp <= 0x66u32)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn hex_val_cp(cp: u32) -> u32 {
     if cp >= 0x30u32 && cp <= 0x39u32 {
         cp - 0x30u32
@@ -37,37 +126,42 @@ priv fn hex_val_cp(cp: u32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 priv fn is_letter_cp(cp: u32) -> bool {
     (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
 }
 
-@inline
+@inline(always)
 priv fn is_ident_start_cp(cp: u32) -> bool {
     cp != EOF_CP && (is_letter_cp(cp) || cp >= 0x80u32 || cp == 0x5Fu32)
 }
 
-@inline
+@inline(always)
 priv fn is_ident_cp(cp: u32) -> bool {
     is_ident_start_cp(cp) || is_digit_cp(cp) || cp == 0x2Du32
 }
 
-@inline
+@inline(always)
 priv fn is_non_printable_cp(cp: u32) -> bool {
     (cp <= 0x08u32) || cp == 0x0Bu32 || (cp >= 0x0Eu32 && cp <= 0x1Fu32) || cp == 0x7Fu32
 }
 
-@inline
+@inline(always)
 priv fn is_whitespace_cp(cp: u32) -> bool {
     cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32
 }
 
-@inline
+@inline(always)
+priv fn is_raw_ws_byte(b: u8) -> bool {
+    TOK_BYTE_CLASS[b.to_u64()] == 1u8
+}
+
+@inline(always)
 priv fn is_valid_escape_pair(c1: u32, c2: u32) -> bool {
     c1 == 0x5Cu32 && c2 != 0x0Au32
 }
 
-@inline
+@inline(always)
 priv fn starts_ident_3(c1: u32, c2: u32, c3: u32) -> bool {
     if c1 == 0x2Du32 {
         is_ident_start_cp(c2) || c2 == 0x2Du32 || is_valid_escape_pair(c2, c3)
@@ -80,7 +174,7 @@ priv fn starts_ident_3(c1: u32, c2: u32, c3: u32) -> bool {
     }
 }
 
-@inline
+@inline(always)
 priv fn starts_number_3(c1: u32, c2: u32, c3: u32) -> bool {
     if c1 == 0x2Bu32 || c1 == 0x2Du32 {
         if is_digit_cp(c2) {
@@ -100,6 +194,7 @@ priv fn starts_number_3(c1: u32, c2: u32, c3: u32) -> bool {
 /// Decode one code point at byte offset `pos` from raw `bytes`, applying W3C CSS Syntax Level 3
 /// §3.3 preprocessing (`\r\n`/`\r`/`\f` -> `\n`, `\0`/invalid UTF-8 -> U+FFFD) without allocating.
 @inline
+@overflow(wrap)
 priv fn decode_preprocessed(bytes: [u8], pos: u64) -> DecodedCp {
     let n: u64 = bytes.len()
     if pos >= n {
@@ -213,14 +308,52 @@ priv fn skip_css_escape_after_backslash(bytes: [u8], pos: u64) -> u64 {
 
 /// Zero-allocation check whether `s` is a single valid W3C CSS Syntax Level 3 `<ident-token>`
 /// (supporting ASCII, Unicode non-ASCII code points, `--*` dashed idents, and CSS escapes).
+@overflow(wrap)
 pub fn is_valid_css_ident(s: str) -> bool {
     let bytes: [u8] = s
     let n: u64 = bytes.len()
     if n == 0u64 {
         return false
     }
+    let b0: u8 = bytes[0u64]
+    // Fast ASCII path for common CSS identifiers (letters/underscore or `--` or `-letter`).
+    if TOK_BYTE_CLASS[b0.to_u64()] == 2u8 {
+        let i: u64 = 1u64
+        while i < n {
+            let k: u8 = IDENT_BYTE_LUT[bytes[i].to_u64()]
+            if k == 1u8 {
+                i += 1u64
+            } else if k == 0u8 {
+                return false
+            } else {
+                break
+            }
+        }
+        if i == n {
+            return true
+        }
+    } else if b0 == '-' && n >= 2u64 {
+        let b1: u8 = bytes[1u64]
+        if b1 == '-' || TOK_BYTE_CLASS[b1.to_u64()] == 2u8 {
+            let i: u64 = 2u64
+            while i < n {
+                let k: u8 = IDENT_BYTE_LUT[bytes[i].to_u64()]
+                if k == 1u8 {
+                    i += 1u64
+                } else if k == 0u8 {
+                    return false
+                } else {
+                    break
+                }
+            }
+            if i == n {
+                return true
+            }
+        }
+    }
+
     let d1: DecodedCp = decode_preprocessed(bytes, 0u64)
-    if bytes[0u64] == 0u8 {
+    if b0 == 0u8 {
         return false
     }
     let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
@@ -261,6 +394,7 @@ pub fn is_valid_css_ident(s: str) -> bool {
 /// Zero-allocation check whether `s` is a valid W3C CSS Custom Properties Level 1 `<custom-property-name>`:
 /// starts with `--`, has at least one additional character (excluding the reserved `--` ident),
 /// and is a valid CSS identifier.
+@inline
 pub fn is_valid_custom_property(s: str) -> bool {
     let bytes: [u8] = s
     let n: u64 = bytes.len()
@@ -275,14 +409,13 @@ pub fn is_valid_custom_property(s: str) -> bool {
 
 // --- Number Conversion (§4.3.13) ---
 
-/// Parse a CSS numeric literal `raw` into `f64` without trapping (handling `.5`, `+.5`, `-.5`,
-/// `-0`, scientific notation `1.5e-3`, and huge overflow/underflow exponents).
-priv fn parse_css_number_f64(bytes: [u8], start: u64, end: u64) -> f64 {
+/// Slow-path fallback for scientific notation, leading dot with >15 digits, or huge exponents.
+@cold
+priv fn parse_css_number_f64_slow(bytes: [u8], start: u64, end: u64) -> f64 {
     let len: u64 = if end >= start { end - start } else { 0u64 }
     if len == 0u64 {
         return 0.0
     }
-    // Check if literal starts with `.` or `+.` or `-.` so we can prepend `0` before `.`.
     let b0: u8 = bytes[start]
     let needs_zero_pad: bool = b0 == '.'
         || ((b0 == '+' || b0 == '-') && len >= 2u64 && bytes[start + 1u64] == '.')
@@ -321,6 +454,7 @@ priv fn parse_css_number_f64(bytes: [u8], start: u64, end: u64) -> f64 {
 
 // --- W3C CSS Syntax Level 3 §4 Tokenizer Engine ---
 
+@cold
 priv fn consume_escaped_cp(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>, esc_start: u64) -> u32 {
     let d1: DecodedCp = decode_preprocessed(bytes, pos)
     if d1.cp == EOF_CP {
@@ -355,7 +489,9 @@ priv fn consume_escaped_cp(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarni
     d1.cp
 }
 
-priv fn consume_ident_sequence(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>) -> str {
+/// Slow path for CSS identifiers containing escapes (`\`), NUL, or non-ASCII UTF-8.
+@cold
+priv fn consume_ident_sequence_slow(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
     loop {
         let cur: DecodedCp = decode_preprocessed(bytes, pos)
@@ -382,7 +518,28 @@ priv fn consume_ident_sequence(bytes: [u8], mut pos: u64, mut warnings: Vec<CssW
     out.to_str() ?? ""
 }
 
-priv fn consume_string_token(bytes: [u8], mut pos: u64, quote: u32, tok_start: u64, mut warnings: Vec<CssWarning>) -> CssToken {
+/// Fast-path ASCII identifier scanner: 1 LUT lookup/byte, 0 heap allocs for <= 23B ASCII idents.
+@inline(always)
+@overflow(wrap)
+priv fn consume_ident_fast(src: view str, mut pos: u64, mut warnings: Vec<CssWarning>) -> str {
+    let bytes: [u8] = src
+    let start: u64 = pos
+    let cur: u64 = start
+    let n: u64 = bytes.len()
+    while cur < n && IDENT_BYTE_LUT[bytes[cur].to_u64()] == 1u8 {
+        cur += 1u64
+    }
+    if cur < n && is_slow_ident_stop(bytes[cur]) {
+        pos = start
+        return consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+    }
+    pos = cur
+    slice_str(src, start, cur)
+}
+
+/// Slow path for CSS strings containing escapes, NUL, CR/FF, or unvalidated non-ASCII bytes.
+@cold
+priv fn consume_string_slow(bytes: [u8], mut pos: u64, quote: u32, tok_start: u64, mut warnings: Vec<CssWarning>) -> CssToken {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
     loop {
         let cur: DecodedCp = decode_preprocessed(bytes, pos)
@@ -395,7 +552,6 @@ priv fn consume_string_token(bytes: [u8], mut pos: u64, quote: u32, tok_start: u
             return .String(out.to_str() ?? "")
         }
         if cur.cp == 0x0Au32 {
-            // §4.3.5: Unescaped newline -> parse error, reconsume newline, return <bad-string-token>.
             warnings.push(CssWarning.new(.BadString, Span.new(tok_start, pos), "unescaped newline inside CSS string"))
             return .BadString
         }
@@ -403,10 +559,8 @@ priv fn consume_string_token(bytes: [u8], mut pos: u64, quote: u32, tok_start: u
             let esc_start: u64 = pos
             let nxt: DecodedCp = decode_preprocessed(bytes, cur.next_pos)
             if nxt.cp == EOF_CP {
-                // §4.3.5: `\` followed by EOF: do nothing (EOF handled next iteration).
                 pos = cur.next_pos
             } else if nxt.cp == 0x0Au32 {
-                // §4.3.5: Escaped newline line continuation — consume both, append nothing.
                 pos = nxt.next_pos
             } else {
                 pos = cur.next_pos
@@ -420,7 +574,44 @@ priv fn consume_string_token(bytes: [u8], mut pos: u64, quote: u32, tok_start: u
     }
 }
 
+/// Fast-path CSS string scanner: slices directly without allocating `Bytes` when no escape/NUL occurs.
+@inline
+@overflow(wrap)
+priv fn consume_string_fast(
+    src: view str,
+    mut pos: u64,
+    quote: u8,
+    tok_start: u64,
+    mut warnings: Vec<CssWarning>,
+) -> CssToken {
+    let bytes: [u8] = src
+    let content_start: u64 = pos
+    let cur: u64 = content_start
+    let n: u64 = bytes.len()
+    while cur < n {
+        let b: u8 = bytes[cur]
+        if b == quote {
+            pos = cur + 1u64
+            return .String(slice_str(src, content_start, cur))
+        }
+        if b == '\\' || b == 0u8 {
+            pos = content_start
+            return consume_string_slow(bytes, mut pos, quote.to_u32(), tok_start, mut warnings)
+        }
+        if b == 0x0Au8 || b == 0x0Du8 || b == 0x0Cu8 {
+            pos = cur
+            warnings.push(CssWarning.new(.BadString, Span { start: tok_start, end: cur }, "unescaped newline inside CSS string"))
+            return .BadString
+        }
+        cur += 1u64
+    }
+    pos = cur
+    warnings.push(CssWarning.new(.UnclosedString, Span { start: tok_start, end: cur }, "unclosed CSS string at EOF"))
+    .String(slice_str(src, content_start, cur))
+}
+
 /// §4.3.14 Consume the remnants of a bad url.
+@cold
 priv fn consume_bad_url_remnants(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>) {
     loop {
         let cur: DecodedCp = decode_preprocessed(bytes, pos)
@@ -444,10 +635,10 @@ priv fn consume_bad_url_remnants(bytes: [u8], mut pos: u64, mut warnings: Vec<Cs
     }
 }
 
-/// §4.3.6 Consume a `<url-token>` (assumes `url(` has already been consumed).
-priv fn consume_url_token(bytes: [u8], mut pos: u64, tok_start: u64, mut warnings: Vec<CssWarning>) -> CssToken {
+/// Slow path for `<url-token>` with escapes, non-ASCII, or malformed remnants.
+@cold
+priv fn consume_url_slow(bytes: [u8], mut pos: u64, tok_start: u64, mut warnings: Vec<CssWarning>) -> CssToken {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    // Consume leading whitespace.
     loop {
         let d: DecodedCp = decode_preprocessed(bytes, pos)
         if is_whitespace_cp(d.cp) {
@@ -515,338 +706,917 @@ priv fn consume_url_token(bytes: [u8], mut pos: u64, tok_start: u64, mut warning
     }
 }
 
-/// §4.3.3 & §4.3.12 Consume a numeric token (`Number`, `Percentage`, or `Dimension`).
-priv fn consume_numeric_token(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>) -> CssToken {
-    let num_start: u64 = pos
-    let is_int: bool = true
-    let d0: DecodedCp = decode_preprocessed(bytes, pos)
-    if d0.cp == 0x2Bu32 || d0.cp == 0x2Du32 {
-        pos = d0.next_pos
+/// Fast-path unquoted `<url-token>` scanner (assumes `url(` already consumed).
+@inline
+@overflow(wrap)
+priv fn consume_url_fast(
+    src: view str,
+    mut pos: u64,
+    tok_start: u64,
+    mut warnings: Vec<CssWarning>,
+) -> CssToken {
+    let bytes: [u8] = src
+    let entry_pos: u64 = pos
+    let cur: u64 = entry_pos
+    let n: u64 = bytes.len()
+    while cur < n && TOK_BYTE_CLASS[bytes[cur].to_u64()] == 1u8 {
+        cur += 1u64
     }
-    loop {
-        let d: DecodedCp = decode_preprocessed(bytes, pos)
-        if is_digit_cp(d.cp) {
-            pos = d.next_pos
+    let url_start: u64 = cur
+    while cur < n {
+        let b: u8 = bytes[cur]
+        if b == ')' {
+            let url_end: u64 = cur
+            pos = cur + 1u64
+            return .Url(slice_str(src, url_start, url_end))
+        }
+        if TOK_BYTE_CLASS[b.to_u64()] == 1u8 {
+            let url_end: u64 = cur
+            while cur < n && TOK_BYTE_CLASS[bytes[cur].to_u64()] == 1u8 {
+                cur += 1u64
+            }
+            if cur < n && bytes[cur] == ')' {
+                pos = cur + 1u64
+                return .Url(slice_str(src, url_start, url_end))
+            }
+            pos = cur
+            if cur >= n {
+                warnings.push(CssWarning.new(.UnclosedString, Span { start: tok_start, end: cur }, "unclosed url(...) at EOF"))
+                return .Url(slice_str(src, url_start, url_end))
+            }
+            warnings.push(CssWarning.new(.BadUrl, Span { start: tok_start, end: cur }, "unexpected whitespace inside unquoted url(...)"))
+            consume_bad_url_remnants(bytes, mut pos, mut warnings)
+            return .BadUrl
+        }
+        if b == '"' || b == '\'' || b == '(' || b == '\\' || b <= 0x1Fu8 || b >= 0x7Fu8 {
+            pos = entry_pos
+            return consume_url_slow(bytes, mut pos, tok_start, mut warnings)
+        }
+        cur += 1u64
+    }
+    pos = cur
+    warnings.push(CssWarning.new(.UnclosedString, Span { start: tok_start, end: cur }, "unclosed url(...) at EOF"))
+    .Url(slice_str(src, url_start, cur))
+}
+
+/// Cold general numeric token handler (scientific notation, leading dot `.5`, `+5`, >15 digits, escaped/dash units).
+@cold
+@overflow(wrap)
+priv fn push_numeric_tok_fast(
+    src: view str,
+    mut pos: u64,
+    mut tokens: Vec<SpannedToken>,
+    mut warnings: Vec<CssWarning>,
+) {
+    let bytes: [u8] = src
+    let num_start: u64 = pos
+    let cur: u64 = num_start
+    let n: u64 = bytes.len()
+    let neg: bool = false
+    let b0: u8 = bytes[cur]
+    if b0 == '-' {
+        neg = true
+        cur += 1u64
+    } else if b0 == '+' {
+        cur += 1u64
+    }
+
+    let mantissa: u64 = 0u64
+    let digits: u64 = 0u64
+    while cur < n {
+        let d: u8 = bytes[cur] - 48u8
+        if d < 10u8 {
+            if digits < 16u64 {
+                mantissa = mantissa * 10u64 + d.to_u64()
+            }
+            digits += 1u64
+            cur += 1u64
         } else {
             break
         }
     }
-    let dot_d: DecodedCp = decode_preprocessed(bytes, pos)
-    if dot_d.cp == 0x2Eu32 {
-        let after_dot: DecodedCp = decode_preprocessed(bytes, dot_d.next_pos)
-        if is_digit_cp(after_dot.cp) {
-            is_int = false
-            pos = after_dot.next_pos
-            loop {
-                let fd: DecodedCp = decode_preprocessed(bytes, pos)
-                if is_digit_cp(fd.cp) {
-                    pos = fd.next_pos
-                } else {
-                    break
-                }
-            }
-        }
-    }
-    let exp_d: DecodedCp = decode_preprocessed(bytes, pos)
-    if exp_d.cp == 0x65u32 || exp_d.cp == 0x45u32 {
-        let e1: DecodedCp = decode_preprocessed(bytes, exp_d.next_pos)
-        let has_exp: bool = false
-        let exp_digit_pos: u64 = exp_d.next_pos
-        if is_digit_cp(e1.cp) {
-            has_exp = true
-            exp_digit_pos = e1.next_pos
-        } else if e1.cp == 0x2Bu32 || e1.cp == 0x2Du32 {
-            let e2: DecodedCp = decode_preprocessed(bytes, e1.next_pos)
-            if is_digit_cp(e2.cp) {
-                has_exp = true
-                exp_digit_pos = e2.next_pos
-            }
-        }
-        if has_exp {
-            is_int = false
-            pos = exp_digit_pos
-            loop {
-                let ed: DecodedCp = decode_preprocessed(bytes, pos)
-                if is_digit_cp(ed.cp) {
-                    pos = ed.next_pos
-                } else {
-                    break
-                }
-            }
-        }
-    }
-    let num_end: u64 = pos
-    let raw_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(num_end - num_start)
-    raw_bytes.push_bytes(bytes[num_start..num_end])
-    let raw: str = raw_bytes.to_str() ?? "0"
-    let value: f64 = parse_css_number_f64(bytes, num_start, num_end)
 
-    let u1: DecodedCp = decode_preprocessed(bytes, pos)
-    let u2: DecodedCp = decode_preprocessed(bytes, u1.next_pos)
-    let u3: DecodedCp = decode_preprocessed(bytes, u2.next_pos)
-    if starts_ident_3(u1.cp, u2.cp, u3.cp) {
-        let unit: str = consume_ident_sequence(bytes, mut pos, mut warnings)
-        return .Dimension { value, is_int, unit, raw }
-    }
-    if u1.cp == 0x25u32 {
-        pos = u1.next_pos
-        return .Percentage { value, raw }
-    }
-    .Number { value, is_int, raw }
-}
-
-/// §4.3.4 Consume an ident-like token (`Ident`, `Function`, `Url`, or `BadUrl`).
-priv fn consume_ident_like_token(bytes: [u8], mut pos: u64, tok_start: u64, mut warnings: Vec<CssWarning>) -> CssToken {
-    let name: str = consume_ident_sequence(bytes, mut pos, mut warnings)
-    let next_d: DecodedCp = decode_preprocessed(bytes, pos)
-    if std.text.eq_ignore_ascii_case(name, "url") && next_d.cp == 0x28u32 {
-        pos = next_d.next_pos
-        // §4.3.4: While the next two input code points are whitespace, consume one whitespace.
-        loop {
-            let w1: DecodedCp = decode_preprocessed(bytes, pos)
-            if !is_whitespace_cp(w1.cp) {
-                break
-            }
-            let w2: DecodedCp = decode_preprocessed(bytes, w1.next_pos)
-            if is_whitespace_cp(w2.cp) {
-                pos = w1.next_pos
+    let is_int: bool = true
+    let frac_digits: u64 = 0u64
+    if cur + 1u64 < n && bytes[cur] == '.' && (bytes[cur + 1u64] - 48u8) < 10u8 {
+        is_int = false
+        cur += 1u64
+        while cur < n {
+            let d: u8 = bytes[cur] - 48u8
+            if d < 10u8 {
+                if digits < 16u64 {
+                    mantissa = mantissa * 10u64 + d.to_u64()
+                    frac_digits += 1u64
+                }
+                digits += 1u64
+                cur += 1u64
             } else {
                 break
             }
         }
-        let p1: DecodedCp = decode_preprocessed(bytes, pos)
-        let p2: DecodedCp = decode_preprocessed(bytes, p1.next_pos)
-        if p1.cp == 0x22u32 || p1.cp == 0x27u32
-            || (is_whitespace_cp(p1.cp) && (p2.cp == 0x22u32 || p2.cp == 0x27u32)) {
+    }
+
+    let has_exp: bool = false
+    if cur + 1u64 < n {
+        let eb: u8 = bytes[cur]
+        if eb == 'e' || eb == 'E' {
+            let e1: u8 = bytes[cur + 1u64]
+            if (e1 - 48u8) < 10u8 {
+                has_exp = true
+                is_int = false
+                cur += 2u64
+                while cur < n && (bytes[cur] - 48u8) < 10u8 {
+                    cur += 1u64
+                }
+            } else if (e1 == '+' || e1 == '-') && cur + 2u64 < n && (bytes[cur + 2u64] - 48u8) < 10u8 {
+                has_exp = true
+                is_int = false
+                cur += 3u64
+                while cur < n && (bytes[cur] - 48u8) < 10u8 {
+                    cur += 1u64
+                }
+            }
+        }
+    }
+
+    let num_end: u64 = cur
+    let raw: str = slice_str(src, num_start, num_end)
+    let value: f64 = if !has_exp && digits <= 15u64 && frac_digits <= 10u64 {
+        let abs_v: f64 = if frac_digits == 0u64 {
+            mantissa.to_f64()
+        } else {
+            mantissa.to_f64() / POW10_F64[frac_digits]
+        }
+        if neg { -abs_v } else { abs_v }
+    } else {
+        parse_css_number_f64_slow(bytes, num_start, num_end)
+    }
+
+    if cur < n {
+        let ub: u8 = bytes[cur]
+        if ub == '%' {
+            cur += 1u64
+            pos = cur
+            tokens.push(SpannedToken { token: .Percentage { value, raw }, span: Span { start: num_start, end: cur } })
+            return
+        }
+        let uc: u8 = TOK_BYTE_CLASS[ub.to_u64()]
+        if uc == 2u8 {
+            let u_start: u64 = cur
+            cur += 1u64
+            while cur < n && IDENT_BYTE_LUT[bytes[cur].to_u64()] == 1u8 {
+                cur += 1u64
+            }
+            let unit: str = if cur < n && is_slow_ident_stop(bytes[cur]) {
+                pos = u_start
+                let u: str = consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+                cur = pos
+                u
+            } else {
+                slice_str(src, u_start, cur)
+            }
+            pos = cur
+            tokens.push(SpannedToken { token: .Dimension { value, is_int, unit, raw }, span: Span { start: num_start, end: cur } })
+            return
+        }
+        if uc == 16u8 || uc == 21u8 || uc == 22u8 {
+            let u1: DecodedCp = decode_preprocessed(bytes, cur)
+            let u2: DecodedCp = decode_preprocessed(bytes, u1.next_pos)
+            let u3: DecodedCp = decode_preprocessed(bytes, u2.next_pos)
+            if starts_ident_3(u1.cp, u2.cp, u3.cp) {
+                pos = cur
+                let unit: str = consume_ident_fast(src, mut pos, mut warnings)
+                tokens.push(SpannedToken { token: .Dimension { value, is_int, unit, raw }, span: Span { start: num_start, end: pos } })
+                return
+            }
+        }
+    }
+    pos = cur
+    tokens.push(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: num_start, end: cur } })
+}
+
+/// Cold general numeric ComponentValue handler (scientific notation, leading dot `.5`, `+5`, >15 digits, escaped/dash units).
+@cold
+@overflow(wrap)
+priv fn push_numeric_cv_fast(
+    src: view str,
+    mut pos: u64,
+    mut out: Vec<ComponentValue>,
+    mut warnings: Vec<CssWarning>,
+) {
+    let bytes: [u8] = src
+    let num_start: u64 = pos
+    let cur: u64 = num_start
+    let n: u64 = bytes.len()
+    let neg: bool = false
+    let b0: u8 = bytes[cur]
+    if b0 == '-' {
+        neg = true
+        cur += 1u64
+    } else if b0 == '+' {
+        cur += 1u64
+    }
+
+    let mantissa: u64 = 0u64
+    let digits: u64 = 0u64
+    while cur < n {
+        let d: u8 = bytes[cur] - 48u8
+        if d < 10u8 {
+            if digits < 16u64 {
+                mantissa = mantissa * 10u64 + d.to_u64()
+            }
+            digits += 1u64
+            cur += 1u64
+        } else {
+            break
+        }
+    }
+
+    let is_int: bool = true
+    let frac_digits: u64 = 0u64
+    if cur + 1u64 < n && bytes[cur] == '.' && (bytes[cur + 1u64] - 48u8) < 10u8 {
+        is_int = false
+        cur += 1u64
+        while cur < n {
+            let d: u8 = bytes[cur] - 48u8
+            if d < 10u8 {
+                if digits < 16u64 {
+                    mantissa = mantissa * 10u64 + d.to_u64()
+                    frac_digits += 1u64
+                }
+                digits += 1u64
+                cur += 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let has_exp: bool = false
+    if cur + 1u64 < n {
+        let eb: u8 = bytes[cur]
+        if eb == 'e' || eb == 'E' {
+            let e1: u8 = bytes[cur + 1u64]
+            if (e1 - 48u8) < 10u8 {
+                has_exp = true
+                is_int = false
+                cur += 2u64
+                while cur < n && (bytes[cur] - 48u8) < 10u8 {
+                    cur += 1u64
+                }
+            } else if (e1 == '+' || e1 == '-') && cur + 2u64 < n && (bytes[cur + 2u64] - 48u8) < 10u8 {
+                has_exp = true
+                is_int = false
+                cur += 3u64
+                while cur < n && (bytes[cur] - 48u8) < 10u8 {
+                    cur += 1u64
+                }
+            }
+        }
+    }
+
+    let num_end: u64 = cur
+    let raw: str = slice_str(src, num_start, num_end)
+    let value: f64 = if !has_exp && digits <= 15u64 && frac_digits <= 10u64 {
+        let abs_v: f64 = if frac_digits == 0u64 {
+            mantissa.to_f64()
+        } else {
+            mantissa.to_f64() / POW10_F64[frac_digits]
+        }
+        if neg { -abs_v } else { abs_v }
+    } else {
+        parse_css_number_f64_slow(bytes, num_start, num_end)
+    }
+
+    if cur < n {
+        let ub: u8 = bytes[cur]
+        if ub == '%' {
+            cur += 1u64
+            pos = cur
+            out.push(.Token(SpannedToken { token: .Percentage { value, raw }, span: Span { start: num_start, end: cur } }))
+            return
+        }
+        let uc: u8 = TOK_BYTE_CLASS[ub.to_u64()]
+        if uc == 2u8 {
+            let u_start: u64 = cur
+            cur += 1u64
+            while cur < n && IDENT_BYTE_LUT[bytes[cur].to_u64()] == 1u8 {
+                cur += 1u64
+            }
+            let unit: str = if cur < n && is_slow_ident_stop(bytes[cur]) {
+                pos = u_start
+                let u: str = consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+                cur = pos
+                u
+            } else {
+                slice_str(src, u_start, cur)
+            }
+            pos = cur
+            out.push(.Token(SpannedToken { token: .Dimension { value, is_int, unit, raw }, span: Span { start: num_start, end: cur } }))
+            return
+        }
+        if uc == 16u8 || uc == 21u8 || uc == 22u8 {
+            let u1: DecodedCp = decode_preprocessed(bytes, cur)
+            let u2: DecodedCp = decode_preprocessed(bytes, u1.next_pos)
+            let u3: DecodedCp = decode_preprocessed(bytes, u2.next_pos)
+            if starts_ident_3(u1.cp, u2.cp, u3.cp) {
+                pos = cur
+                let unit: str = consume_ident_fast(src, mut pos, mut warnings)
+                out.push(.Token(SpannedToken { token: .Dimension { value, is_int, unit, raw }, span: Span { start: num_start, end: pos } }))
+                return
+            }
+        }
+    }
+    pos = cur
+    out.push(.Token(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: num_start, end: cur } }))
+}
+
+/// Fast ASCII check for `url` (case-insensitive) when `len == 3`.
+@inline(always)
+priv fn is_url_ident_bytes(bytes: [u8], start: u64, end: u64) -> bool {
+    end >= start
+        && (end - start) == 3u64
+        && (bytes[start] | 32u8) == 'u'
+        && (bytes[start + 1u64] | 32u8) == 'r'
+        && (bytes[start + 2u64] | 32u8) == 'l'
+}
+
+/// Handle `url(` per W3C §4.3.4 (quoted `url("...")` -> `Function("url")`, unquoted -> `Url`/`BadUrl`).
+@inline
+@overflow(wrap)
+priv fn consume_url_or_fn_after_lparen(
+    src: view str,
+    mut pos: u64,
+    move name: str,
+    tok_start: u64,
+    mut warnings: Vec<CssWarning>,
+) -> CssToken {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    // §4.3.4: While the next two input code points are whitespace, consume one whitespace.
+    loop {
+        if pos >= n { break }
+        let b1: u8 = bytes[pos]
+        if !is_raw_ws_byte(b1) { break }
+        let p1_next: u64 = if b1 == 0x0Du8 && pos + 1u64 < n && bytes[pos + 1u64] == 0x0Au8 {
+            pos + 2u64
+        } else {
+            pos + 1u64
+        }
+        if p1_next < n && is_raw_ws_byte(bytes[p1_next]) {
+            pos = p1_next
+        } else {
+            break
+        }
+    }
+    if pos < n {
+        let b1: u8 = bytes[pos]
+        if b1 == '"' || b1 == '\'' {
             return .Function(name)
         }
-        return consume_url_token(bytes, mut pos, tok_start, mut warnings)
+        if is_raw_ws_byte(b1) {
+            let p1_next: u64 = if b1 == 0x0Du8 && pos + 1u64 < n && bytes[pos + 1u64] == 0x0Au8 {
+                pos + 2u64
+            } else {
+                pos + 1u64
+            }
+            if p1_next < n && (bytes[p1_next] == '"' || bytes[p1_next] == '\'') {
+                return .Function(name)
+            }
+        }
     }
-    if next_d.cp == 0x28u32 {
-        pos = next_d.next_pos
+    consume_url_fast(src, mut pos, tok_start, mut warnings)
+}
+
+/// §4.3.4 Consume an ident-like token (`Ident`, `Function`, `Url`, or `BadUrl`) — slow/general fallback.
+@cold
+@overflow(wrap)
+priv fn consume_ident_like_fast(
+    src: view str,
+    mut pos: u64,
+    tok_start: u64,
+    mut warnings: Vec<CssWarning>,
+) -> CssToken {
+    let bytes: [u8] = src
+    let start: u64 = pos
+    let name: str = consume_ident_fast(src, mut pos, mut warnings)
+    if pos < bytes.len() && bytes[pos] == '(' {
+        let ident_end: u64 = pos
+        pos += 1u64
+        if (ident_end - start == 3u64 && is_url_ident_bytes(bytes, start, ident_end))
+            || (name.len() == 3u64 && std.text.eq_ignore_ascii_case(name, "url"))
+        {
+            return consume_url_or_fn_after_lparen(src, mut pos, move name, tok_start, mut warnings)
+        }
         return .Function(name)
     }
     .Ident(name)
 }
 
-/// §4.3.2 Consume zero or more consecutive `/* ... */` comments, recording warnings for unclosed
-/// comments and capturing `/*! ... */` license comments.
-priv fn consume_comments(
+/// §4.3.2 Skip one `/* ... */` comment (assumes `bytes[pos] == '/' && bytes[pos + 1] == '*'`),
+/// recording unclosed comments and optionally capturing `/*! ... */` license comments.
+@inline
+@overflow(wrap)
+priv fn consume_one_comment_fast(
     bytes: [u8],
     mut pos: u64,
     tok_count: u64,
+    capture_license: bool,
     mut warnings: Vec<CssWarning>,
     mut license_comments: Vec<LicenseComment>,
 ) {
-    loop {
-        let d1: DecodedCp = decode_preprocessed(bytes, pos)
-        if d1.cp != 0x2Fu32 {
+    let n: u64 = bytes.len()
+    let c_start: u64 = pos
+    pos += 2u64
+    let is_license: bool = capture_license && pos < n && bytes[pos] == '!'
+    let closed: bool = false
+    while pos + 1u64 < n {
+        if bytes[pos] == '*' && bytes[pos + 1u64] == '/' {
+            pos += 2u64
+            closed = true
             break
         }
-        let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
-        if d2.cp != 0x2Au32 {
-            break
-        }
-        let c_start: u64 = pos
-        pos = d2.next_pos
-        let first_inner: DecodedCp = decode_preprocessed(bytes, pos)
-        let is_license: bool = first_inner.cp == 0x21u32
-        let closed: bool = false
-        loop {
-            let cur: DecodedCp = decode_preprocessed(bytes, pos)
-            if cur.cp == EOF_CP {
-                warnings.push(CssWarning.new(.UnclosedComment, Span.new(c_start, pos), "unclosed CSS comment at EOF"))
-                break
-            }
-            if cur.cp == 0x2Au32 {
-                let nxt: DecodedCp = decode_preprocessed(bytes, cur.next_pos)
-                if nxt.cp == 0x2Fu32 {
-                    pos = nxt.next_pos
-                    closed = true
-                    break
-                }
-            }
-            pos = cur.next_pos
-        }
-        if is_license {
-            let text_raw: str = preprocess_css_bytes(bytes[c_start..pos])
-            let text: str = if closed { text_raw } else { "${text_raw}*/" }
-            license_comments.push(LicenseComment {
-                token_index: tok_count,
-                span: Span.new(c_start, pos),
-                text,
-            })
-        }
+        pos += 1u64
+    }
+    if !closed {
+        pos = n
+        warnings.push(CssWarning.new(.UnclosedComment, Span.new(c_start, pos), "unclosed CSS comment at EOF"))
+    }
+    if is_license {
+        let text_raw: str = preprocess_css_bytes(bytes[c_start..pos])
+        let text: str = if closed { text_raw } else { "${text_raw}*/" }
+        license_comments.push(LicenseComment {
+            token_index: tok_count,
+            span: Span.new(c_start, pos),
+            text,
+        })
     }
 }
 
-/// Tokenize raw CSS bytes per W3C CSS Syntax Module Level 3 (§3.3 & §4), collecting tokens,
-/// non-fatal warnings, and preserved `/*! ... */` license comments. Never traps on any byte input.
-pub fn tokenize_bytes_full(bytes: [u8]) -> TokenizeResult {
-    let tokens: Vec<SpannedToken> = Vec.with_capacity<SpannedToken>(bytes.len() / 4u64 + 8u64)
+/// Skip zero or more consecutive `/* ... */` comments without allocating `LicenseComment` records.
+@inline(always)
+@overflow(wrap)
+priv fn skip_comments_parser(bytes: [u8], mut pos: u64, mut warnings: Vec<CssWarning>) {
+    let cur: u64 = pos
+    let n: u64 = bytes.len()
+    while cur + 1u64 < n && bytes[cur] == '/' && bytes[cur + 1u64] == '*' {
+        let c_start: u64 = cur
+        cur += 2u64
+        let closed: bool = false
+        while cur + 1u64 < n {
+            if bytes[cur] == '*' && bytes[cur + 1u64] == '/' {
+                cur += 2u64
+                closed = true
+                break
+            }
+            cur += 1u64
+        }
+        if !closed {
+            cur = n
+            warnings.push(CssWarning.new(.UnclosedComment, Span { start: c_start, end: cur }, "unclosed CSS comment at EOF"))
+            break
+        }
+    }
+    pos = cur
+}
+
+/// Fast check whether `bytes[pos..]` starts a CSS identifier (without allocating).
+@inline(always)
+@overflow(wrap)
+priv fn starts_ident_at(bytes: [u8], pos: u64) -> bool {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        return false
+    }
+    let b0: u8 = bytes[pos]
+    let c0: u8 = TOK_BYTE_CLASS[b0.to_u64()]
+    if c0 == 2u8 {
+        return true
+    }
+    if c0 == 16u8 {
+        // `-` followed by ASCII ident-start or `-`
+        if pos + 1u64 >= n {
+            return false
+        }
+        let b1: u8 = bytes[pos + 1u64]
+        let c1: u8 = TOK_BYTE_CLASS[b1.to_u64()]
+        if c1 == 2u8 || c1 == 16u8 {
+            return true
+        }
+        if c1 != 21u8 && c1 != 22u8 {
+            return false
+        }
+    } else if c0 != 21u8 && c0 != 22u8 {
+        return false
+    }
+    let d1: DecodedCp = decode_preprocessed(bytes, pos)
+    let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
+    let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
+    starts_ident_3(d1.cp, d2.cp, d3.cp)
+}
+
+/// Internal LUT-accelerated W3C CSS Syntax Level 3 tokenizer operating directly on `view str`.
+@overflow(wrap)
+priv fn tokenize_impl(src: view str) -> TokenizeResult {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let tokens: Vec<SpannedToken> = Vec.with_capacity<SpannedToken>(n / 4u64 + 8u64)
     let warnings: Vec<CssWarning> = []
     let license_comments: Vec<LicenseComment> = []
     let pos: u64 = 0u64
-    let n: u64 = bytes.len()
 
     while pos < n {
-        consume_comments(bytes, mut pos, tokens.len(), mut warnings, mut license_comments)
         let tok_start: u64 = pos
-        let d1: DecodedCp = decode_preprocessed(bytes, pos)
-        if d1.cp == EOF_CP {
-            break
-        }
-        let cp: u32 = d1.cp
-        if is_whitespace_cp(cp) {
-            pos = d1.next_pos
-            loop {
-                let dw: DecodedCp = decode_preprocessed(bytes, pos)
-                if is_whitespace_cp(dw.cp) {
-                    pos = dw.next_pos
-                } else {
-                    break
+        let b: u8 = bytes[pos]
+        match TOK_BYTE_CLASS[b.to_u64()] {
+            1u8 => {
+                pos += 1u64
+                while pos < n && TOK_BYTE_CLASS[bytes[pos].to_u64()] == 1u8 {
+                    pos += 1u64
                 }
-            }
-            tokens.push(SpannedToken.new(.Whitespace, Span.new(tok_start, pos)))
-        } else if cp == 0x22u32 || cp == 0x27u32 {
-            pos = d1.next_pos
-            let tok: CssToken = consume_string_token(bytes, mut pos, cp, tok_start, mut warnings)
-            tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
-        } else if cp == 0x23u32 {
-            pos = d1.next_pos
-            let n1: DecodedCp = decode_preprocessed(bytes, pos)
-            let n2: DecodedCp = decode_preprocessed(bytes, n1.next_pos)
-            let n3: DecodedCp = decode_preprocessed(bytes, n2.next_pos)
-            if is_ident_cp(n1.cp) || is_valid_escape_pair(n1.cp, n2.cp) {
-                let is_id: bool = starts_ident_3(n1.cp, n2.cp, n3.cp)
-                let value: str = consume_ident_sequence(bytes, mut pos, mut warnings)
-                tokens.push(SpannedToken.new(.Hash { value, is_id }, Span.new(tok_start, pos)))
-            } else {
-                tokens.push(SpannedToken.new(.Delim(0x23u32), Span.new(tok_start, pos)))
-            }
-        } else if cp == 0x28u32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.LeftParen, Span.new(tok_start, pos)))
-        } else if cp == 0x29u32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.RightParen, Span.new(tok_start, pos)))
-        } else if cp == 0x2Cu32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.Comma, Span.new(tok_start, pos)))
-        } else if cp == 0x3Au32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.Colon, Span.new(tok_start, pos)))
-        } else if cp == 0x3Bu32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.Semicolon, Span.new(tok_start, pos)))
-        } else if cp == 0x5Bu32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.LeftSquare, Span.new(tok_start, pos)))
-        } else if cp == 0x5Du32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.RightSquare, Span.new(tok_start, pos)))
-        } else if cp == 0x7Bu32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.LeftCurly, Span.new(tok_start, pos)))
-        } else if cp == 0x7Du32 {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.RightCurly, Span.new(tok_start, pos)))
-        } else if cp == 0x2Bu32 {
-            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
-            let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
-            if starts_number_3(cp, d2.cp, d3.cp) {
-                let tok: CssToken = consume_numeric_token(bytes, mut pos, mut warnings)
-                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
-            } else {
-                pos = d1.next_pos
-                tokens.push(SpannedToken.new(.Delim(0x2Bu32), Span.new(tok_start, pos)))
-            }
-        } else if cp == 0x2Du32 {
-            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
-            let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
-            if starts_number_3(cp, d2.cp, d3.cp) {
-                let tok: CssToken = consume_numeric_token(bytes, mut pos, mut warnings)
-                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
-            } else if d2.cp == 0x2Du32 && d3.cp == 0x3Eu32 {
-                pos = d3.next_pos
-                tokens.push(SpannedToken.new(.Cdc, Span.new(tok_start, pos)))
-            } else if starts_ident_3(cp, d2.cp, d3.cp) {
-                let tok: CssToken = consume_ident_like_token(bytes, mut pos, tok_start, mut warnings)
-                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
-            } else {
-                pos = d1.next_pos
-                tokens.push(SpannedToken.new(.Delim(0x2Du32), Span.new(tok_start, pos)))
-            }
-        } else if cp == 0x2Eu32 {
-            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
-            let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
-            if starts_number_3(cp, d2.cp, d3.cp) {
-                let tok: CssToken = consume_numeric_token(bytes, mut pos, mut warnings)
-                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
-            } else {
-                pos = d1.next_pos
-                tokens.push(SpannedToken.new(.Delim(0x2Eu32), Span.new(tok_start, pos)))
-            }
-        } else if cp == 0x3Cu32 {
-            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
-            let d3: DecodedCp = decode_preprocessed(bytes, d2.next_pos)
-            let d4: DecodedCp = decode_preprocessed(bytes, d3.next_pos)
-            if d2.cp == 0x21u32 && d3.cp == 0x2Du32 && d4.cp == 0x2Du32 {
-                pos = d4.next_pos
-                tokens.push(SpannedToken.new(.Cdo, Span.new(tok_start, pos)))
-            } else {
-                pos = d1.next_pos
-                tokens.push(SpannedToken.new(.Delim(0x3Cu32), Span.new(tok_start, pos)))
-            }
-        } else if cp == 0x40u32 {
-            pos = d1.next_pos
-            let n1: DecodedCp = decode_preprocessed(bytes, pos)
-            let n2: DecodedCp = decode_preprocessed(bytes, n1.next_pos)
-            let n3: DecodedCp = decode_preprocessed(bytes, n2.next_pos)
-            if starts_ident_3(n1.cp, n2.cp, n3.cp) {
-                let name: str = consume_ident_sequence(bytes, mut pos, mut warnings)
-                tokens.push(SpannedToken.new(.AtKeyword(name), Span.new(tok_start, pos)))
-            } else {
-                tokens.push(SpannedToken.new(.Delim(0x40u32), Span.new(tok_start, pos)))
-            }
-        } else if cp == 0x5Cu32 {
-            let d2: DecodedCp = decode_preprocessed(bytes, d1.next_pos)
-            if is_valid_escape_pair(cp, d2.cp) {
-                let tok: CssToken = consume_ident_like_token(bytes, mut pos, tok_start, mut warnings)
-                tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
-            } else {
-                warnings.push(CssWarning.new(.InvalidEscape, Span.new(tok_start, d1.next_pos), "invalid backslash escape before newline"))
-                pos = d1.next_pos
-                tokens.push(SpannedToken.new(.Delim(0x5Cu32), Span.new(tok_start, pos)))
-            }
-        } else if is_digit_cp(cp) {
-            let tok: CssToken = consume_numeric_token(bytes, mut pos, mut warnings)
-            tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
-        } else if is_ident_start_cp(cp) {
-            let tok: CssToken = consume_ident_like_token(bytes, mut pos, tok_start, mut warnings)
-            tokens.push(SpannedToken.new(move tok, Span.new(tok_start, pos)))
-        } else {
-            pos = d1.next_pos
-            tokens.push(SpannedToken.new(.Delim(cp), Span.new(tok_start, pos)))
+                tokens.push(SpannedToken { token: .Whitespace, span: Span { start: tok_start, end: pos } })
+            },
+            2u8 => {
+                pos += 1u64
+                while pos < n && IDENT_BYTE_LUT[bytes[pos].to_u64()] == 1u8 {
+                    pos += 1u64
+                }
+                if pos < n {
+                    let sb: u8 = bytes[pos]
+                    if sb == '(' {
+                        let ident_end: u64 = pos
+                        let name: str = slice_str(src, tok_start, ident_end)
+                        pos += 1u64
+                        if ident_end - tok_start == 3u64 && is_url_ident_bytes(bytes, tok_start, ident_end) {
+                            let tok: CssToken = consume_url_or_fn_after_lparen(src, mut pos, move name, tok_start, mut warnings)
+                            tokens.push(SpannedToken { token: move tok, span: Span { start: tok_start, end: pos } })
+                        } else {
+                            tokens.push(SpannedToken { token: .Function(name), span: Span { start: tok_start, end: pos } })
+                        }
+                    } else if is_slow_ident_stop(sb) {
+                        pos = tok_start
+                        let tok: CssToken = consume_ident_like_fast(src, mut pos, tok_start, mut warnings)
+                        tokens.push(SpannedToken { token: move tok, span: Span { start: tok_start, end: pos } })
+                    } else {
+                        let name: str = slice_str(src, tok_start, pos)
+                        tokens.push(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: pos } })
+                    }
+                } else {
+                    let name: str = slice_str(src, tok_start, pos)
+                    tokens.push(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            3u8 => {
+                let acc: u64 = (b - 48u8).to_u64()
+                pos += 1u64
+                let digs: u64 = 1u64
+                while pos < n {
+                    let d: u8 = bytes[pos] - 48u8
+                    if d < 10u8 {
+                        acc = acc * 10u64 + d.to_u64()
+                        digs += 1u64
+                        pos += 1u64
+                    } else {
+                        break
+                    }
+                }
+                let is_int: bool = true
+                let frac_digs: u64 = 0u64
+                if pos + 1u64 < n && bytes[pos] == '.' && (bytes[pos + 1u64] - 48u8) < 10u8 {
+                    is_int = false
+                    pos += 1u64
+                    while pos < n {
+                        let d: u8 = bytes[pos] - 48u8
+                        if d < 10u8 {
+                            acc = acc * 10u64 + d.to_u64()
+                            digs += 1u64
+                            frac_digs += 1u64
+                            pos += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if digs > 15u64 || frac_digs > 10u64 || (pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E')) {
+                    pos = tok_start
+                    push_numeric_tok_fast(src, mut pos, mut tokens, mut warnings)
+                } else {
+                    let raw: str = slice_str(src, tok_start, pos)
+                    let value: f64 = if is_int { acc.to_f64() } else { acc.to_f64() / POW10_F64[frac_digs] }
+                    if pos < n {
+                        let ub: u8 = bytes[pos]
+                        if ub == '%' {
+                            pos += 1u64
+                            tokens.push(SpannedToken { token: .Percentage { value, raw }, span: Span { start: tok_start, end: pos } })
+                        } else {
+                            let uc: u8 = TOK_BYTE_CLASS[ub.to_u64()]
+                            if uc == 2u8 {
+                                let u_start: u64 = pos
+                                pos += 1u64
+                                while pos < n && IDENT_BYTE_LUT[bytes[pos].to_u64()] == 1u8 {
+                                    pos += 1u64
+                                }
+                                let unit: str = if pos < n && is_slow_ident_stop(bytes[pos]) {
+                                    pos = u_start
+                                    consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+                                } else {
+                                    slice_str(src, u_start, pos)
+                                }
+                                tokens.push(SpannedToken { token: .Dimension { value, is_int, unit, raw }, span: Span { start: tok_start, end: pos } })
+                            } else if uc == 16u8 || uc == 21u8 || uc == 22u8 {
+                                pos = tok_start
+                                push_numeric_tok_fast(src, mut pos, mut tokens, mut warnings)
+                            } else {
+                                tokens.push(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: tok_start, end: pos } })
+                            }
+                        }
+                    } else {
+                        tokens.push(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: tok_start, end: pos } })
+                    }
+                }
+            },
+            4u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .Colon, span: Span { start: tok_start, end: pos } })
+            },
+            5u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .Semicolon, span: Span { start: tok_start, end: pos } })
+            },
+            6u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .Comma, span: Span { start: tok_start, end: pos } })
+            },
+            7u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .LeftParen, span: Span { start: tok_start, end: pos } })
+            },
+            8u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .RightParen, span: Span { start: tok_start, end: pos } })
+            },
+            9u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .LeftSquare, span: Span { start: tok_start, end: pos } })
+            },
+            10u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .RightSquare, span: Span { start: tok_start, end: pos } })
+            },
+            11u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .LeftCurly, span: Span { start: tok_start, end: pos } })
+            },
+            12u8 => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .RightCurly, span: Span { start: tok_start, end: pos } })
+            },
+            13u8 => {
+                pos += 1u64
+                let tok: CssToken = consume_string_fast(src, mut pos, b, tok_start, mut warnings)
+                tokens.push(SpannedToken { token: move tok, span: Span { start: tok_start, end: pos } })
+            },
+            14u8 => {
+                pos += 1u64
+                if pos < n {
+                    let nb: u8 = bytes[pos]
+                    let nk: u8 = IDENT_BYTE_LUT[nb.to_u64()]
+                    if nk == 1u8 {
+                        let is_id: bool = TOK_BYTE_CLASS[nb.to_u64()] == 2u8
+                            || (nb == '-' && starts_ident_at(bytes, pos))
+                        let h_start: u64 = pos
+                        pos += 1u64
+                        while pos < n && IDENT_BYTE_LUT[bytes[pos].to_u64()] == 1u8 {
+                            pos += 1u64
+                        }
+                        let value: str = if pos < n && is_slow_ident_stop(bytes[pos]) {
+                            pos = h_start
+                            consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+                        } else {
+                            slice_str(src, h_start, pos)
+                        }
+                        tokens.push(SpannedToken { token: .Hash { value, is_id }, span: Span { start: tok_start, end: pos } })
+                    } else if nk == 2u8 {
+                        let n1: DecodedCp = decode_preprocessed(bytes, pos)
+                        let n2: DecodedCp = decode_preprocessed(bytes, n1.next_pos)
+                        let n3: DecodedCp = decode_preprocessed(bytes, n2.next_pos)
+                        if is_ident_cp(n1.cp) || is_valid_escape_pair(n1.cp, n2.cp) {
+                            let is_id: bool = starts_ident_3(n1.cp, n2.cp, n3.cp)
+                            let value: str = consume_ident_fast(src, mut pos, mut warnings)
+                            tokens.push(SpannedToken { token: .Hash { value, is_id }, span: Span { start: tok_start, end: pos } })
+                        } else {
+                            tokens.push(SpannedToken { token: .Delim(0x23u32), span: Span { start: tok_start, end: pos } })
+                        }
+                    } else {
+                        tokens.push(SpannedToken { token: .Delim(0x23u32), span: Span { start: tok_start, end: pos } })
+                    }
+                } else {
+                    tokens.push(SpannedToken { token: .Delim(0x23u32), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            15u8 => {
+                pos += 1u64
+                if starts_ident_at(bytes, pos) {
+                    let name: str = consume_ident_fast(src, mut pos, mut warnings)
+                    tokens.push(SpannedToken { token: .AtKeyword(name), span: Span { start: tok_start, end: pos } })
+                } else {
+                    tokens.push(SpannedToken { token: .Delim(0x40u32), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            16u8 => {
+                if pos + 1u64 < n {
+                    let b1: u8 = bytes[pos + 1u64]
+                    if (b1 - 48u8) < 10u8 {
+                        let acc: u64 = (b1 - 48u8).to_u64()
+                        pos += 2u64
+                        let digs: u64 = 1u64
+                        while pos < n {
+                            let d: u8 = bytes[pos] - 48u8
+                            if d < 10u8 {
+                                acc = acc * 10u64 + d.to_u64()
+                                digs += 1u64
+                                pos += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        let is_int: bool = true
+                        let frac_digs: u64 = 0u64
+                        if pos + 1u64 < n && bytes[pos] == '.' && (bytes[pos + 1u64] - 48u8) < 10u8 {
+                            is_int = false
+                            pos += 1u64
+                            while pos < n {
+                                let d: u8 = bytes[pos] - 48u8
+                                if d < 10u8 {
+                                    acc = acc * 10u64 + d.to_u64()
+                                    digs += 1u64
+                                    frac_digs += 1u64
+                                    pos += 1u64
+                                } else {
+                                    break
+                                }
+                            }
+                        }
+                        if digs > 15u64 || frac_digs > 10u64 || (pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E')) {
+                            pos = tok_start
+                            push_numeric_tok_fast(src, mut pos, mut tokens, mut warnings)
+                        } else {
+                            let raw: str = slice_str(src, tok_start, pos)
+                            let abs_v: f64 = if is_int { acc.to_f64() } else { acc.to_f64() / POW10_F64[frac_digs] }
+                            let value: f64 = -abs_v
+                            if pos < n {
+                                let ub: u8 = bytes[pos]
+                                if ub == '%' {
+                                    pos += 1u64
+                                    tokens.push(SpannedToken { token: .Percentage { value, raw }, span: Span { start: tok_start, end: pos } })
+                                } else {
+                                    let uc: u8 = TOK_BYTE_CLASS[ub.to_u64()]
+                                    if uc == 2u8 {
+                                        let u_start: u64 = pos
+                                        pos += 1u64
+                                        while pos < n && IDENT_BYTE_LUT[bytes[pos].to_u64()] == 1u8 {
+                                            pos += 1u64
+                                        }
+                                        let unit: str = if pos < n && is_slow_ident_stop(bytes[pos]) {
+                                            pos = u_start
+                                            consume_ident_sequence_slow(bytes, mut pos, mut warnings)
+                                        } else {
+                                            slice_str(src, u_start, pos)
+                                        }
+                                        tokens.push(SpannedToken { token: .Dimension { value, is_int, unit, raw }, span: Span { start: tok_start, end: pos } })
+                                    } else if uc == 16u8 || uc == 21u8 || uc == 22u8 {
+                                        pos = tok_start
+                                        push_numeric_tok_fast(src, mut pos, mut tokens, mut warnings)
+                                    } else {
+                                        tokens.push(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: tok_start, end: pos } })
+                                    }
+                                }
+                            } else {
+                                tokens.push(SpannedToken { token: .Number { value, is_int, raw }, span: Span { start: tok_start, end: pos } })
+                            }
+                        }
+                    } else if b1 == '-' && pos + 2u64 < n && bytes[pos + 2u64] == '>' {
+                        pos += 3u64
+                        tokens.push(SpannedToken { token: .Cdc, span: Span { start: tok_start, end: pos } })
+                    } else if b1 == '-' || TOK_BYTE_CLASS[b1.to_u64()] == 2u8 {
+                        pos += 2u64
+                        while pos < n && IDENT_BYTE_LUT[bytes[pos].to_u64()] == 1u8 {
+                            pos += 1u64
+                        }
+                        if pos < n {
+                            let sb: u8 = bytes[pos]
+                            if sb == '(' {
+                                let name: str = slice_str(src, tok_start, pos)
+                                pos += 1u64
+                                tokens.push(SpannedToken { token: .Function(name), span: Span { start: tok_start, end: pos } })
+                            } else if is_slow_ident_stop(sb) {
+                                pos = tok_start
+                                let tok: CssToken = consume_ident_like_fast(src, mut pos, tok_start, mut warnings)
+                                tokens.push(SpannedToken { token: move tok, span: Span { start: tok_start, end: pos } })
+                            } else {
+                                let name: str = slice_str(src, tok_start, pos)
+                                tokens.push(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: pos } })
+                            }
+                        } else {
+                            let name: str = slice_str(src, tok_start, pos)
+                            tokens.push(SpannedToken { token: .Ident(name), span: Span { start: tok_start, end: pos } })
+                        }
+                    } else if b1 == '.' && pos + 2u64 < n && (bytes[pos + 2u64] - 48u8) < 10u8 {
+                        push_numeric_tok_fast(src, mut pos, mut tokens, mut warnings)
+                    } else if starts_ident_at(bytes, pos) {
+                        let tok: CssToken = consume_ident_like_fast(src, mut pos, tok_start, mut warnings)
+                        tokens.push(SpannedToken { token: move tok, span: Span { start: tok_start, end: pos } })
+                    } else {
+                        pos += 1u64
+                        tokens.push(SpannedToken { token: .Delim(0x2Du32), span: Span { start: tok_start, end: pos } })
+                    }
+                } else {
+                    pos += 1u64
+                    tokens.push(SpannedToken { token: .Delim(0x2Du32), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            17u8 => {
+                if pos + 1u64 < n
+                    && ((bytes[pos + 1u64] - 48u8) < 10u8
+                        || (bytes[pos + 1u64] == '.' && pos + 2u64 < n && (bytes[pos + 2u64] - 48u8) < 10u8))
+                {
+                    push_numeric_tok_fast(src, mut pos, mut tokens, mut warnings)
+                } else {
+                    pos += 1u64
+                    tokens.push(SpannedToken { token: .Delim(0x2Bu32), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            18u8 => {
+                if pos + 1u64 < n && (bytes[pos + 1u64] - 48u8) < 10u8 {
+                    push_numeric_tok_fast(src, mut pos, mut tokens, mut warnings)
+                } else {
+                    pos += 1u64
+                    tokens.push(SpannedToken { token: .Delim(0x2Eu32), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            19u8 => {
+                if pos + 1u64 < n && bytes[pos + 1u64] == '*' {
+                    consume_one_comment_fast(bytes, mut pos, tokens.len(), true, mut warnings, mut license_comments)
+                } else {
+                    pos += 1u64
+                    tokens.push(SpannedToken { token: .Delim(0x2Fu32), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            20u8 => {
+                if n >= 4u64 && pos <= n - 4u64 && bytes[pos + 1u64] == '!' && bytes[pos + 2u64] == '-' && bytes[pos + 3u64] == '-' {
+                    pos += 4u64
+                    tokens.push(SpannedToken { token: .Cdo, span: Span { start: tok_start, end: pos } })
+                } else {
+                    pos += 1u64
+                    tokens.push(SpannedToken { token: .Delim(0x3Cu32), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            21u8 => {
+                let d2: DecodedCp = decode_preprocessed(bytes, pos + 1u64)
+                if is_valid_escape_pair(0x5Cu32, d2.cp) {
+                    let tok: CssToken = consume_ident_like_fast(src, mut pos, tok_start, mut warnings)
+                    tokens.push(SpannedToken { token: move tok, span: Span { start: tok_start, end: pos } })
+                } else {
+                    warnings.push(CssWarning.new(.InvalidEscape, Span { start: tok_start, end: pos + 1u64 }, "invalid backslash escape before newline"))
+                    pos += 1u64
+                    tokens.push(SpannedToken { token: .Delim(0x5Cu32), span: Span { start: tok_start, end: pos } })
+                }
+            },
+            22u8 => {
+                let tok: CssToken = consume_ident_like_fast(src, mut pos, tok_start, mut warnings)
+                tokens.push(SpannedToken { token: move tok, span: Span { start: tok_start, end: pos } })
+            },
+            _ => {
+                pos += 1u64
+                tokens.push(SpannedToken { token: .Delim(b.to_u32()), span: Span { start: tok_start, end: pos } })
+            },
         }
     }
 
     TokenizeResult { tokens, warnings, license_comments }
 }
 
+/// Tokenize raw CSS bytes per W3C CSS Syntax Module Level 3 (§3.3 & §4), collecting tokens,
+/// non-fatal warnings, and preserved `/*! ... */` license comments. Never traps on any byte input.
+pub fn tokenize_bytes_full(bytes: [u8]) -> TokenizeResult {
+    let s: str = bytes_to_valid_utf8(bytes)
+    tokenize_impl(s)
+}
+
 /// Tokenize a CSS string and return tokens, warnings, and license comments.
 pub fn tokenize_with_warnings(src: str) -> TokenizeResult {
-    tokenize_bytes_full(src)
+    tokenize_impl(src)
 }
 
 /// Tokenize a CSS string into spanned W3C CSS Syntax Level 3 tokens.
 pub fn tokenize(src: str) -> Vec<SpannedToken> {
-    let TokenizeResult { tokens, .. } = tokenize_bytes_full(src)
+    let TokenizeResult { tokens, .. } = tokenize_impl(src)
     tokens
 }
 
 /// Tokenize raw CSS bytes into spanned W3C CSS Syntax Level 3 tokens.
 pub fn tokenize_bytes(bytes: [u8]) -> Vec<SpannedToken> {
-    let TokenizeResult { tokens, .. } = tokenize_bytes_full(bytes)
+    let s: str = bytes_to_valid_utf8(bytes)
+    let TokenizeResult { tokens, .. } = tokenize_impl(s)
     tokens
 }

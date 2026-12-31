@@ -9,21 +9,25 @@ pub struct Span {
 }
 
 /// Construct a byte span `[start, end)`.
+@inline(always)
 pub fn Span.new(start: u64, end: u64) -> Span {
     Span { start, end }
 }
 
 /// Byte length of the span (`end - start`, or `0` if inverted).
+@inline(always)
 pub fn Span.len(s: Span) -> u64 {
     if s.end >= s.start { s.end - s.start } else { 0u64 }
 }
 
 /// True when the span covers zero bytes.
+@inline(always)
 pub fn Span.is_empty(s: Span) -> bool {
     s.end <= s.start
 }
 
 /// Merge two spans into their enclosing bounding span.
+@inline(always)
 pub fn Span.merge(a: Span, b: Span) -> Span {
     let start: u64 = if a.start <= b.start { a.start } else { b.start }
     let end: u64 = if a.end >= b.end { a.end } else { b.end }

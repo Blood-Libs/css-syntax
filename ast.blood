@@ -65,6 +65,7 @@ pub enum ComponentValue {
 }
 
 /// Return the byte `Span` covered by a `ComponentValue`.
+@inline(always)
 pub fn ComponentValue.span(cv: ComponentValue) -> Span {
     match cv {
         .Token(st) => st.span,
@@ -74,6 +75,7 @@ pub fn ComponentValue.span(cv: ComponentValue) -> Span {
 }
 
 /// True iff `cv` is a `<whitespace-token>`.
+@inline(always)
 pub fn ComponentValue.is_whitespace(cv: ComponentValue) -> bool {
     match cv {
         .Token(st) => st.token is .Whitespace,

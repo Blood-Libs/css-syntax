@@ -2,6 +2,13 @@
 
 All notable changes to `css_syntax` will be documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Single-Pass Unified `view str` Streaming Parser (`parser.blood`):** Eliminated intermediate `Vec<SpannedToken>`, top-level `Vec<ComponentValue>`, `raw_prelude` copies, top-level `SimpleBlock` deep clones, and dual `src`/`bytes` aliasing in `parse_stylesheet*` and `parse_component_values*`. Unified block, function, and prelude parsing into an inlined 256-byte LUT `stream_cv_loop` with local register cursor, inlined positive/negative integers & decimals, inlined `--*`/`-*` identifiers, and direct in-place emplacement (zero 72B–96B `sret` copies).
+- **Zero-Allocation SSO ASCII Tokenizer (`tokenizer.blood`):** Replaced per-token `std.bytes.Bytes.with_capacity(...)` heap allocations and per-byte `decode_preprocessed` calls with 256-byte dispatch/ident LUTs (`TOK_BYTE_CLASS`, `IDENT_BYTE_LUT`), 2-op ASCII stop checks (`is_slow_ident_stop`), zero-allocation inline SSO string slicing (`src[a..b].to_owned()` for all `<= 23` B idents, numbers, units, hashes, and strings), inline positive/negative integer & decimal numeric parsing (avoiding `std.num.parse_f64_bytes` on standard CSS numbers), and raw-byte comment skipping.
+- **Fused Declaration Extraction & Direct Token Emplacement (`parser.blood`):** Fused declaration head/value/`!important` scanning in `parse_style_block_cv` + `push_declaration_fast` (emplacing `Declaration` directly into `decls` without 72B `sret`), added direct token emplacement (`push_cloned_cv` / `clone_cv_range` / `clone_cv_single`) avoiding 3-level `noinline` retain chains on non-block tokens, compact byte-switched `classify_at_rule` with `@cold` rare fallback, and right-sized AST `Vec` capacities. All 8 hot parser/tokenizer functions verify `379 proved, 0 checked (100.0% loop-proved)` under `blood profile --prove`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
