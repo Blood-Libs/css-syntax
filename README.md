@@ -1,5 +1,9 @@
 # `css_syntax`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/css-syntax@v0.2.0 --name css_syntax` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` clean-room implementation of **W3C CSS Syntax Module Level 3**, **W3C Selectors Level 4** (including §16 specificity and `An+B`), **W3C CSS Nesting Module Level 1** (`&`), **W3C CSS Custom Properties Level 1** (`--*` & `var()`), a strictly idempotent **CSS minifier**, a **pretty formatter**, and an **RFC 8259 JSON exporter**.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std` only).
@@ -11,7 +15,7 @@ Pure Blood `v0.0.26` clean-room implementation of **W3C CSS Syntax Module Level 
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/css-syntax@v0.1.0
+blood pkg add github:Blood-Libs/css-syntax@v0.2.0
 ```
 
 ## Quick Examples
@@ -97,6 +101,27 @@ assert report.cyclic_vars.len() == 2u64
 - **Property Value Grammar & Layout Cascade:** This package covers CSS syntax, selectors, specificity, minification/formatting, and custom property substitution. Full browser DOM selector matching, cascade inheritance trees across DOM nodes, and per-property CSS Values & Units grammar validation (e.g. validating `grid-template-areas` or computing `calc()` arithmetic) are intentionally outside scope.
 - **Zero-Unit Minification Safety:** By design, `minify_css` only strips units from zero length dimensions (`0px`, `0em`, `0rem`, etc.) outside `calc()`/`min()`/`max()`/`clamp()` and custom properties, keeping `0%`, `0s`, `0ms`, `0deg`, `0fr` intact to avoid breaking animations, gradients, and grid tracks.
 - **Color Optimization Scope:** Hex colors are shortened (`#aabbcc` → `#abc`, `#aabbccdd` → `#abcd`) in declaration values without rewriting named colors (`white` ↔ `#fff`) or converting `rgb()`/`hsl()` spaces.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `cssparser` 0.38.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`17192694448954466934`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 94-css-syntax Benchmark Workload (W3C CSS Syntax Level 3 Stylesheet, At-Rule, Declaration & Token Parse)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.035 ms/call | 0.536 ms/call | Rust 1.93× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2408 KiB | 2620 KiB | -8% |
+| **Native ELF binary** (stripped release) | 253.9 KiB | 337.7 KiB | -25% |
+| **Release build time** (cold) | 2.4s | 4.6s | 1.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.380 ms/call | 0.779 ms/call | Rust 1.77× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 137.8 KiB / **56.4 KiB** | 70.6 KiB / 25.5 KiB | +122% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 95.5 KiB / **46.7 KiB** | 55.7 KiB / 23.5 KiB | +98% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=38 executed=38 passed=38 failed=0 skipped=0 refused=0` (1.71s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **1.93×** natively (`1.035 ms` vs `0.536 ms`) and Rust leads **1.77×** in WASM32 (+98% `Oz` gz), with `0 unsafe`, `caps: []`, -25% native ELF, and -8% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
