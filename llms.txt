@@ -1,0 +1,29 @@
+# css-syntax (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) W3C CSS Syntax Level 3 tokenizer & stylesheet parser, Selectors Level 4 specificity engine, minifier, and custom property resolver
+
+- Version: v0.2.0
+- Package name: css_syntax
+- Install: `blood pkg add github:Blood-Libs/css-syntax@v0.2.0 --name css_syntax`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/css-syntax
+- Docs: https://blood-libs.github.io/css-syntax/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.035 ms vs Rust 0.536 ms (0.52x Rust/Blood)
+- WASM32: Blood 1.380 ms vs Rust 0.779 ms
+- Native ELF: Blood 253.9 KiB vs Rust 337.7 KiB (-25%)
+- Peak RSS: Blood 2408 KiB vs Rust 2620 KiB (-8%)
+
+## Modules (8 source files, 7965 LOC, 36 pub fn)
+- `ast.blood` (202 LOC, 0 pub fn, 9 pub types)
+- `error.blood` (111 LOC, 0 pub fn, 4 pub types)
+- `minify.blood` (892 LOC, 8 pub fn, 1 pub types)
+- `parser.blood` (1879 LOC, 8 pub fn, 1 pub types)
+- `selector.blood` (1297 LOC, 5 pub fn, 10 pub types)
+- `token.blood` (346 LOC, 5 pub fn, 4 pub types)
+- `tokenizer.blood` (1622 LOC, 8 pub fn, 0 pub types)
+- `vars.blood` (442 LOC, 2 pub fn, 4 pub types)
